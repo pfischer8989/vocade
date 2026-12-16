@@ -116,7 +116,7 @@ Done when: CI is green on both platforms and clap-validator passes.
 
 ### Phase 1: DSP core, I/O and parameters
 
-- The I/O layout: main stereo input (the voice), a sidechain input (the optional carrier), a note input port (MIDI), stereo out.
+- The I/O layout: main stereo input (the voice), a stereo sidechain input (the optional carrier), a note input port (CLAP notes or MIDI), stereo out.
 - The filter-bank vocoder with selectable band count, the envelope followers, and a first built-in carrier (saw, pulse and noise blend, sub, robot mode) playing from MIDI.
 - Carrier select (built-in or sidechain; the sidechain replaces the built-in carrier, never blends with it), dry/wet and output level.
 - The parameter table, with the parameter-ID contract test.
