@@ -1,11 +1,12 @@
 //! Vocade — a dark, robotic vocoder: a CLAP plugin on AURA.
 //!
-//! For now this is the scaffold: a stereo effect that passes its input
-//! through unchanged, so the build, the tests, CI and the plugin's identity
-//! are in place before any sound is made. The vocoder itself (the voice from
-//! the main input, the carrier from a built-in synth played by MIDI or from a
-//! sidechain input) comes in Phase 1 of `docs/vocade-plan.md`. `vision.md`
-//! says what is built so far.
+//! Phase 1 has begun: the I/O layout (the voice on the main stereo input,
+//! an optional carrier on a stereo sidechain input, a note input for the
+//! built-in carrier, stereo out) and the parameter table are in place. The
+//! vocoder engine is not yet: the main input still passes through unchanged,
+//! and no parameter changes the sound. The engine comes in the next Phase 1
+//! pull requests of `docs/vocade-plan.md`. `vision.md` says what is built so
+//! far.
 //!
 //! ```bash
 //! cargo aura build --clap --release
@@ -14,24 +15,11 @@
 
 use aura::prelude::*;
 
+pub mod params;
 #[cfg(test)]
 mod test_support;
 
-// ---------------------------------------------------------------------------
-// Params
-// ---------------------------------------------------------------------------
-
-/// The plugin's parameters. The scaffold has none yet: Phase 1 brings the
-/// parameter table, and with it the IDs that saved projects depend on. AURA's
-/// derive needs at least one field, so the output meter the faceplate will
-/// read stands in. A meter is not a host parameter and has no saved-project
-/// contract: AURA gives it an ID of its own, outside the parameter range.
-#[derive(Params)]
-pub struct VocadeParams {
-    /// The output level, for the faceplate's meter. Not written yet.
-    #[meter]
-    pub output_meter: MeterSlot,
-}
+pub use params::{BandCount, CarrierSource, SubShape, VocadeParams, VoiceMode};
 
 // ---------------------------------------------------------------------------
 // Plugin
@@ -60,13 +48,18 @@ impl PluginLogic for Vocade {
         let mut info = PluginInfo::new("Vocade", "cListen4", env!("CARGO_PKG_VERSION"), "vocade-aura");
         info.clap_id = "net.clisten4.vocade";
         info.category = PluginCategory::Effect;
+        // The note input plays the built-in carrier. CLAP notes are
+        // preferred, so each note keeps its ID; MIDI is accepted too.
+        info.accepts_midi_in = true;
+        info.midi_input_dialect = MidiDialect::Clap;
         info
     }
 
-    /// Stereo in, stereo out. Phase 1 adds the sidechain carrier input and
-    /// the note input (`docs/vocade-plan.md`).
+    /// The voice on the main stereo input, an optional carrier on a stereo
+    /// sidechain input, and stereo out. One layout only, so hosts see no
+    /// choice of configurations.
     fn bus_layouts() -> Vec<BusLayout> {
-        vec![BusLayout::stereo()]
+        vec![vocade_layout()]
     }
 
     fn init(_params: &Self::Params, _sample_rate: f64) -> Self::DspState {
@@ -88,10 +81,16 @@ impl PluginLogic for Vocade {
     }
 }
 
+/// Vocade's one bus layout: stereo main in and out, plus a stereo sidechain
+/// input for the optional carrier.
+const fn vocade_layout() -> BusLayout {
+    BusLayout::stereo().with_sidechain(ChannelConfig::Stereo)
+}
+
 /// Writes each main input channel to the output channel of the same number,
-/// unchanged, and silence to any output channel with no input. Copies through
-/// `scratch`, a piece at a time, so it is right when the host processes in
-/// place.
+/// unchanged, and silence to any output channel with no input. The sidechain
+/// input is not read yet. Copies through `scratch`, a piece at a time, so it
+/// is right when the host processes in place.
 fn pass_through(scratch: &mut [f32], buffer: &mut AudioBuffer<'_, f32>) {
     let samples = buffer.num_samples();
     let inputs = buffer.num_main_inputs();
@@ -133,19 +132,28 @@ mod tests {
         assert_eq!(info.clap_id, "net.clisten4.vocade");
         assert_eq!(info.bundle_id, "vocade-aura");
         assert_eq!(info.category, PluginCategory::Effect);
+        assert!(info.accepts_midi_in, "the note input plays the built-in carrier");
+        assert_eq!(info.midi_input_dialect, MidiDialect::Clap);
         assert!(!info.emits_midi);
     }
 
+    /// One layout: the voice on the main stereo input, the optional carrier
+    /// on a stereo sidechain input, stereo out. No latency.
     #[test]
-    fn layout_is_stereo_in_and_out() {
+    fn layout_is_voice_sidechain_and_stereo_out() {
         let layouts = Vocade::bus_layouts();
-        assert_eq!(layouts, vec![BusLayout::stereo()]);
-    }
+        assert_eq!(layouts.len(), 1);
+        let layout = layouts[0];
+        assert_eq!(layout.main_in, Some(ChannelConfig::Stereo));
+        assert_eq!(layout.sidechain_in, Some(ChannelConfig::Stereo));
+        assert_eq!(layout.main_out, ChannelConfig::Stereo);
+        assert_eq!(layout.aux_out, None);
+        assert_eq!(layout.input_port_count(), 2);
+        assert_eq!(layout.output_port_count(), 1);
 
-    #[test]
-    fn has_no_host_parameters_yet() {
         let params = VocadeParams::default();
-        assert!(params.param_infos().is_empty(), "the parameter table comes in Phase 1");
+        let state = Vocade::init(&params, 48_000.0);
+        assert_eq!(Vocade::latency(&state), 0);
     }
 
     #[test]
@@ -181,18 +189,43 @@ mod tests {
         }
     }
 
-    /// `process` makes no heap allocation.
+    /// With a carrier on the sidechain, the main input still comes out
+    /// unchanged: the engine that reads the sidechain is not built yet.
     #[test]
-    fn process_does_not_allocate() {
+    fn sidechain_does_not_reach_the_output_yet() {
+        const LEN: usize = 512;
         let params = VocadeParams::default();
         let mut state = Vocade::init(&params, 48_000.0);
-        Vocade::reset(&mut state, &params, &AudioConfig::new(48_000.0, 10_000).with_channels(2, 2));
-        let input = [test_signal(10_000, 0.0), test_signal(10_000, 1.0)];
+        let config = AudioConfig::new(48_000.0, LEN).with_channels(2, 2).with_sidechain_channels(2);
+        Vocade::reset(&mut state, &params, &config);
+        let voice = [test_signal(LEN, 0.0), test_signal(LEN, 1.0)];
+        let carrier = [test_signal(LEN, 2.0), test_signal(LEN, 3.0)];
+        let in_refs: Vec<&[f32]> = voice.iter().chain(&carrier).map(Vec::as_slice).collect();
+        let mut out = vec![vec![f32::NAN; LEN]; 2];
+        {
+            let mut out_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+            let mut buffer = AudioBuffer::from_slices_checked_with_sidechain(&in_refs, &mut out_refs, LEN, 2, 2);
+            let mut ctx = ProcessContext::new(48_000.0, LEN);
+            assert_eq!(Vocade::process(&mut state, &params, &mut buffer, &mut ctx), ProcessStatus::Continue);
+        }
+        assert_eq!(out[0], voice[0]);
+        assert_eq!(out[1], voice[1]);
+    }
+
+    /// `process` makes no heap allocation, with the sidechain connected.
+    #[test]
+    fn process_does_not_allocate() {
+        const LEN: usize = 10_000;
+        let params = VocadeParams::default();
+        let mut state = Vocade::init(&params, 48_000.0);
+        let config = AudioConfig::new(48_000.0, LEN).with_channels(2, 2).with_sidechain_channels(2);
+        Vocade::reset(&mut state, &params, &config);
+        let input = [test_signal(LEN, 0.0), test_signal(LEN, 1.0), test_signal(LEN, 2.0), test_signal(LEN, 3.0)];
         let in_refs: Vec<&[f32]> = input.iter().map(Vec::as_slice).collect();
-        let mut out = vec![vec![0.0f32; 10_000]; 2];
+        let mut out = vec![vec![0.0f32; LEN]; 2];
         let mut out_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
-        let mut buffer = AudioBuffer::from_slices_checked(&in_refs, &mut out_refs, 10_000);
-        let mut ctx = ProcessContext::new(48_000.0, 10_000);
+        let mut buffer = AudioBuffer::from_slices_checked_with_sidechain(&in_refs, &mut out_refs, LEN, 2, 2);
+        let mut ctx = ProcessContext::new(48_000.0, LEN);
         let (status, allocations) = count_allocations(|| Vocade::process(&mut state, &params, &mut buffer, &mut ctx));
         assert_eq!(status, ProcessStatus::Continue);
         assert_eq!(allocations, 0, "process allocated");

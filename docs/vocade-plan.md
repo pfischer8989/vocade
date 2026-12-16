@@ -66,7 +66,7 @@ flowchart LR
   ANA --> ENV[Band envelopes]
   ENV --> FRZ[Freeze / formant shift]
   MIDI[Note input] --> SYN[Built-in carrier: saw, pulse, noise, sub, unison, robot]
-  SC[Sidechain carrier] --> SEL[Carrier select]
+  SC[Sidechain carrier] --> SEL[Carrier select: one or the other]
   SYN --> SEL
   SEL --> SYNB[Synthesis bank]
   FRZ --> SYNB
@@ -83,9 +83,31 @@ flowchart LR
 
 Parameter IDs are grouped in blocks of 100 so each section has room to grow, as the contract requires: vocoder 100–199, carrier 200–299, character 300–399, output 900–999. The exact table (names, ranges, defaults, units and choice order) is fixed by the Phase 1 PR and pinned by a contract test from then on; that PR is an "Escalate to Paul" item and waits for his yes.
 
+The proposed table, as `src/params.rs` declares it and its contract test pins it. Every parameter is automatable.
+
+| ID | Name | Section | Range | Default | Unit |
+|---|---|---|---|---|---|
+| 100 | Bands | Vocoder | choice: 8, 12, 16, 24, 32 | 16 | |
+| 101 | Attack | Vocoder | 0.5 to 100, log | 3 | ms |
+| 102 | Release | Vocoder | 5 to 1000, log | 40 | ms |
+| 200 | Carrier | Carrier | choice: Built-in, Sidechain | Built-in | |
+| 201 | Saw Level | Carrier | 0 to 100 | 100 | % |
+| 202 | Pulse Level | Carrier | 0 to 100 | 0 | % |
+| 203 | Pulse Width | Carrier | 5 to 95 | 50 | % |
+| 204 | Noise Level | Carrier | 0 to 100 | 10 | % |
+| 205 | Sub Level | Carrier | 0 to 100 | 25 | % |
+| 206 | Sub Shape | Carrier | choice: Sine, Square | Sine | |
+| 207 | Robot Mode | Carrier | off / on | on | |
+| 208 | Robot Pitch | Carrier | C1 to C5 (MIDI notes 24 to 72), shown as note names | C2 (note 36, about 65.4 Hz) | |
+| 209 | Voice Mode | Carrier | choice: Poly, Mono, Legato | Poly | |
+| 900 | Dry/Wet | Output | 0 to 100 | 100 | % |
+| 901 | Output Level | Output | −24 to +12 | 0 | dB |
+
+Note names count middle C (MIDI note 60) as C4. The character block (300–399) stays empty until Phase 2 adds formant shift, unvoiced pass-through, freeze, drive and dark tone; unison and glide join the carrier block then. Voice Mode is in the table from Phase 1 so the carrier's note handling has it from the start; the voices themselves come with Phase 2 as planned.
+
 ## Roadmap
 
-### Phase 0: scaffold (this PR)
+### Phase 0: scaffold (done)
 
 - The public repo, vision.md (with CPU budgets and the "Escalate to Paul" list), this plan, README, GPL-3.0-or-later, and the AURA and Slint pins.
 - A stereo pass-through effect with the identity `net.clisten4.vocade`, and its tests.
@@ -131,6 +153,7 @@ Done when: Paul signs off the faceplate, and the presets load from the host's br
 
 ## Questions still open for Paul
 
+- **Parameter table:** are the names, ranges, defaults and units above right? The table becomes the saved-project contract once approved.
 - **Stereo:** analyse the voice summed to mono (proposed), or keep left and right voices separate?
 - **CPU budgets:** are the proposed budgets in vision.md acceptable?
 - **Faceplate size:** what size should the faceplate be?

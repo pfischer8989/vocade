@@ -10,7 +10,7 @@ It is a personal instrument. Its sound is Paul's call.
 
 The work is carried out as small PRs, in the phases of [docs/vocade-plan.md](docs/vocade-plan.md).
 
-**Today:** the scaffold (Phase 0). The crate builds as a stereo audio effect that passes its input through unchanged and has no parameters yet. CI builds it, runs clippy and the tests, times it in a release build, validates the built `.clap` on Linux and on both slices of a universal macOS bundle, and renders the editor window, which is a plain placeholder until the faceplate pull request. Phase 1 (the DSP core, the I/O layout, the parameters and their tests) is next.
+**Today:** the start of Phase 1. The plugin has its I/O layout (the voice on the main stereo input, an optional carrier on a stereo sidechain input, a note input, stereo out) and its parameter table, pinned by the parameter-ID contract test and waiting for Paul's approval. The vocoder engine is not built yet: the main input passes through unchanged and no parameter changes the sound. CI builds it, runs clippy and the tests, times it in a release build, validates the built `.clap` on Linux and on both slices of a universal macOS bundle, and renders the editor window, which is a plain placeholder until the faceplate pull request. The rest of Phase 1 (the filter bank, the envelope followers and the built-in carrier) is next.
 
 ## Inputs and outputs (Paul's decision)
 
@@ -83,6 +83,7 @@ These are proposals for Paul to accept with the plan. Phase 1 states the measure
 ## In scope (now)
 
 - The Phase 0 scaffold: these docs, the plan, the crate and build setup, CI, a pass-through plugin, and tests.
+- Phase 1, started: the I/O layout, the parameter table and its contract test.
 
 The roadmap is in `docs/vocade-plan.md`: Phase 1 DSP core, I/O and parameters; Phase 2 character and the built-in carrier's full voice; Phase 3 the faceplate (held for Paul's sign-off) and factory presets; Phase 4 polish. Each later phase gets its own brief.
 
@@ -137,4 +138,4 @@ The plugin's identity. It is part of the saved-project contract above and change
 - `bundle_id` and crate name `vocade-aura`.
 - Vendor "cListen4" (`aura.toml` vendor id `clisten4`).
 - License GPL-3.0-or-later.
-- Category Effect. Today: stereo audio in and out. From Phase 1, as Paul decided: the main stereo input (the voice), a sidechain input (the optional carrier), a note input port (MIDI, playing the built-in carrier), and stereo out. Phase 1 fixes these, and after that they are part of the contract.
+- Category Effect. As Paul decided: the main stereo input (the voice), a stereo sidechain input (the optional carrier), a note input port (CLAP notes or MIDI, playing the built-in carrier), and stereo out. Phase 1 fixes these, and once Paul approves the Phase 1 parameter table they are part of the contract.

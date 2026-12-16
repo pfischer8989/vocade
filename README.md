@@ -11,10 +11,12 @@ plan is [docs/vocade-plan.md](docs/vocade-plan.md).
 
 ## Status
 
-Phase 0, the scaffold. Vocade builds as a stereo audio effect that passes its
-input through unchanged and has no parameters yet. The vocoder comes in
-Phase 1. The editor window is a placeholder until the faceplate pull request,
-which waits for Paul's visual sign-off.
+Phase 1 has begun. Vocade has its I/O layout (the voice on the main stereo
+input, an optional carrier on a stereo sidechain input, a note input, stereo
+out) and its parameter table, pinned by a contract test. The vocoder engine
+comes next: until then the main input passes through unchanged and no
+parameter changes the sound. The editor window is a placeholder until the
+faceplate pull request, which waits for Paul's visual sign-off.
 
 ## Building
 
@@ -36,14 +38,11 @@ Every pull request and push to `main` runs:
 
 - **test** (Linux): build, clippy, `cargo test`, the CPU budget tests in a
   release build (vision.md, "CPU budgets"), a release `Vocade.clap`, and
-  clap-validator on it. One test is skipped: `param-conversions`, because the
-  pinned validator crashes (divides by zero) on a plugin with no parameters.
-  The skip goes when Phase 1 adds the parameter table.
+  clap-validator on it, with no test skipped.
 - **macos**: `cargo test`, the CPU budget tests in a release build, a
   universal (arm64 and x86_64) `Vocade.clap` built by
-  `tools/package-macos.sh`, clap-validator on both slices (with the same
-  skip), and the zipped
-  bundle as an artifact.
+  `tools/package-macos.sh`, clap-validator on both slices (no test skipped),
+  and the zipped bundle as an artifact.
 - **faceplate**: renders `ui/main.slint` headless with the pinned
   `slint-viewer` and uploads the PNGs.
 
