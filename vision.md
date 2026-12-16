@@ -15,10 +15,17 @@ The work is carried out as small PRs, in the phases of [docs/vocade-plan.md](doc
 ## Inputs and outputs (Paul's decision)
 
 - **The voice (the modulator)** comes from the track's **main audio input**. It is what the vocoder listens to: its spectral envelope shapes the carrier.
-- **The carrier** is what the voice is printed onto. By default it is a **built-in carrier synth played by MIDI** through the plugin's note input. Optionally, the carrier comes from **another track through a sidechain (aux) audio input**.
+- **The carrier** is what the voice is printed onto. By default it is a **built-in carrier synth played by MIDI** through the plugin's note input. Optionally, the carrier comes from **another track through a sidechain (aux) audio input**; when chosen, it **replaces** the built-in carrier (the two are never blended).
 - **The output** is stereo, on the main output.
 
 The planned signal flow: voice (main in) → analysis filter bank → band envelopes → applied to the carrier (built-in synth from MIDI, or the sidechain input) through a matching synthesis filter bank → unvoiced pass-through, drive and dark tone → dry/wet → main out.
+
+Paul also decided:
+
+- **Polyphony:** the built-in carrier plays chords, up to 8 voices, with a mono/legato option.
+- **Bands:** 8, 12, 16, 24 or 32, with 16 as the default.
+- **Robot mode:** with no MIDI playing, the built-in carrier holds a fixed pitch, C2 by default.
+- **Look:** black and emerald green, with emerald green LEDs and accents. The faceplate still waits for his visual sign-off.
 
 ## Inspiration, not imitation
 
@@ -90,7 +97,7 @@ The roadmap is in `docs/vocade-plan.md`: Phase 1 DSP core, I/O and parameters; P
 The repo is **public from day one**. So:
 
 - Commits use the author `Paul Fischer <5440865+pfischer8989@users.noreply.github.com>`.
-- PR descriptions and commit messages are plain summaries of the change.
+- PR descriptions and commit messages are plain summaries of the change. No commit on `main` names the agent pipeline; review fix-up commits get plain titles such as `fix: ...` or `docs: ...` (Paul decided).
 - Nothing committed, and no PR text or commit message, names machines or machine IDs, hostnames, local paths, relay or agent-infrastructure details, or any other repository of Paul's.
 - CI runs on GitHub-hosted runners only, never a self-hosted runner, with `permissions: contents: read`.
 - No tags, releases or announcements unless Paul asks.
@@ -104,7 +111,7 @@ The repo is **public from day one**. So:
 
 ## Escalate to Paul (never auto-merge)
 
-- **ANY faceplate, look or character change:** colours, layout, texture, fonts, knob and LED style, the black-and-grey metal with red LEDs direction, the mockup itself, and the plugin's sonic character. Paul signs off every look change, and the faceplate PR waits for his visual sign-off.
+- **ANY faceplate, look or character change:** colours, layout, texture, fonts, knob and LED style, the black and emerald green direction (emerald green LEDs and accents, as Paul decided), the mockup itself, and the plugin's sonic character. Paul signs off every look change, and the faceplate PR waits for his visual sign-off.
 - **Sound or default changes Paul didn't explicitly ask for**, including tuning defaults and ranges.
 - **Anything that could break saved projects (param-ID and range contracts):**
   - parameter IDs, names, ranges, defaults, units or choice order;
@@ -115,7 +122,7 @@ The repo is **public from day one**. So:
 - **Releases, tags and announcements**, running a release workflow, publishing artifacts outside CI, and sharing the plugin binaries.
 - **Making other repos public.**
 - **ANY network code.** No network on the audio thread, ever.
-- AURA or Slint version bumps, switching framework or format, or adding AU, VST3 or MPE.
+- AURA or Slint version bumps, switching framework or format, or adding AU, VST3, LV2 or MPE.
 - Changes to how the plugin is built or installed (`Cargo.toml` dependency sources, `aura.toml`, `build.rs`) beyond what CI needs or the plan lists.
 - License changes, Apple Developer ID signing and notarization.
 - **Adding latency** Paul hasn't agreed to.

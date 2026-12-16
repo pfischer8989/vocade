@@ -1,0 +1,3 @@
+# Short, plain subjects for automatic fix-up commits.
+commit:
+  fix_message: "fix: address {{.Step}} findings"
