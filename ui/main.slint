@@ -1,0 +1,38 @@
+// Vocade's editor window: a PLACEHOLDER, not the faceplate.
+//
+// The faceplate (black and grey metal with red LEDs, in the family style)
+// comes in its own pull request and waits for Paul's visual sign-off before
+// it merges (vision.md, "Escalate to Paul"). Until then this plain window
+// keeps the build (build.rs) and CI's faceplate render job working. The
+// plugin does not open it yet.
+
+import "NotoSans-Regular.ttf";
+
+export component AppWindow inherits Window {
+    in property <string> note: "PLACEHOLDER — THE FACEPLATE AWAITS PAUL'S SIGN-OFF";
+
+    preferred-width: 640px;
+    preferred-height: 360px;
+    title: "Vocade";
+    background: #111111;
+    default-font-family: "Noto Sans";
+
+    VerticalLayout {
+        alignment: center;
+        spacing: 12px;
+
+        Text {
+            text: "VOCADE";
+            color: #c8c8c8;
+            font-size: 32px;
+            horizontal-alignment: center;
+        }
+
+        Text {
+            text: root.note;
+            color: #7a7a7a;
+            font-size: 12px;
+            horizontal-alignment: center;
+        }
+    }
+}

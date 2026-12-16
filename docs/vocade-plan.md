@@ -1,0 +1,142 @@
+# Vocade plan: a dark, robotic vocoder
+
+A phased plan for Vocade, Paul's vocoder for dark robotic voices in his "cognition" music: a CLAP plugin on AURA and Slint, in the family look of black and grey metal with red LEDs. Character over transparency. The factory proposes the sound and the look; Paul approves the look, and the faceplate waits for his sign-off.
+
+**The short version:**
+A filter-bank (channel) vocoder with a selectable number of bands. The voice comes in on the main input; the carrier is a built-in synth played by MIDI, or another track through the sidechain input. The built-in carrier blends saw, pulse and noise, adds a sub octave and unison, and has a "robot" mode that holds a fixed pitch when no MIDI plays. Around it: formant shift, unvoiced (sibilance) pass-through, freeze, drive and dark tone shaping, and a dry/wet mix. A handful of dark robotic factory presets. Phase 1 builds the DSP core, the I/O layout, the parameters and their tests.
+
+## Decisions from Paul
+
+| Topic | Decision |
+|---|---|
+| Name and identity | Vocade. Vendor cListen4, CLAP id `net.clisten4.vocade`, GPL-3.0-or-later. |
+| Stack | Rust 2024, AURA pinned at commit 1e7a78a, Slint `=1.18.1`, CLAP only. |
+| Voice (modulator) | The track's main audio input. |
+| Carrier | A built-in carrier synth played by MIDI, plus an optional sidechain carrier from another track (an aux audio input). |
+| Goal | Dark robotic voices. Character over transparency. |
+| Look | The family style: black and grey metal with red LEDs, unless Paul says otherwise. The faceplate PR never auto-merges; it waits for Paul's visual sign-off. |
+| Repo | Public from day one. Plain PR and commit text; no machine names, paths, relay details or other repo names; GitHub-hosted CI with read-only permissions; no tags or releases unless Paul asks. |
+| References | Vital and other products are references only: no code, presets, names or web calls are copied or used. |
+
+## Vision and character
+
+A vocoder that sounds like a machine thinking out loud. The aim is not the cleanest intelligibility but a voice with a body of metal: buzzing, dark, slightly broken, still clearly speaking. The default patch should already sound robotic with nothing but a voice and one held note, and robot mode should make it speak with no MIDI at all.
+
+## Sound engine
+
+### The filter-bank vocoder
+
+- **Analysis:** the voice (main input, summed to mono for analysis) runs through a bank of band-pass filters spread on a log scale across about 80 Hz to 12 kHz. Each band's level is followed by an envelope follower with its own attack and release.
+- **Synthesis:** the carrier runs through a matching bank. Each carrier band is scaled by the voice's level in the same band, and the bands are summed.
+- **Bands:** selectable, proposed 8, 12, 16, 24 or 32, default 16. Fewer bands are grittier and more robotic; more are clearer. Changing the band count crossfades so it never clicks.
+- **Filters:** 4th-order band-passes (two cascaded 2-pole sections) per band, written fresh here. Coefficients are worked out in `init`/`reset` and when a parameter moves, never by allocating.
+- **Envelope followers:** attack and release controls (a "reaction" pair), with a fast default for speech.
+- **Stereo:** the carrier and output are stereo. Unison spreads the built-in carrier across the field; a stereo sidechain carrier keeps its own image.
+- **No latency.** A filter bank adds none.
+
+### The built-in carrier
+
+| Control | What it does |
+|---|---|
+| Wave blend | Saw, pulse (with width) and noise, blended. Band-limited oscillators, so high notes don't alias. |
+| Sub | A sine or square an octave down, mixed in. |
+| Unison | 1 to 7 detuned copies, spread across the stereo field, kept at the same loudness. |
+| Robot mode | With no MIDI playing, the carrier holds a fixed pitch (a Robot Pitch control), so the voice speaks in a monotone with nothing to play. A held note takes over. |
+| Glide | A short portamento between notes. |
+| Polyphony | Proposed 8 voices for chords, with a mono/legato option. |
+
+### Character and shaping
+
+- **Formant shift:** shifts the voice's band levels up or down the carrier's bands, from about −12 to +12 semitones, for larger or smaller "throats". Done by remapping band levels, so it adds no latency.
+- **Unvoiced (sibilance) pass-through:** a high-passed copy of the voice's own consonants (s, t, sh) mixed back in, gated by how noisy the voice is, so words stay intelligible.
+- **Freeze:** holds the current band levels, turning a moment of speech into a sustained machine vowel.
+- **Drive:** saturation after the vocoder, from warm to broken.
+- **Dark tone:** a tilt or low-pass shaping that takes the fizz off the top, plus an optional low emphasis.
+- **Dry/wet mix:** blends the voice back in. At 0 the voice passes through unchanged.
+- **Output level.**
+
+### Signal flow as Mermaid
+
+```mermaid
+flowchart LR
+  VOICE[Voice: main input] --> ANA[Analysis bank: 8 to 32 bands]
+  ANA --> ENV[Band envelopes]
+  ENV --> FRZ[Freeze / formant shift]
+  MIDI[Note input] --> SYN[Built-in carrier: saw, pulse, noise, sub, unison, robot]
+  SC[Sidechain carrier] --> SEL[Carrier select]
+  SYN --> SEL
+  SEL --> SYNB[Synthesis bank]
+  FRZ --> SYNB
+  VOICE --> UNV[Unvoiced pass-through]
+  SYNB --> SUM[Sum]
+  UNV --> SUM
+  SUM --> DRV[Drive and dark tone]
+  DRV --> MIX[Dry/wet]
+  VOICE --> MIX
+  MIX --> OUT[Main out]
+```
+
+## Parameters (Phase 1 proposal)
+
+Parameter IDs are grouped in blocks of 100 so each section has room to grow, as the contract requires: vocoder 100–199, carrier 200–299, character 300–399, output 900–999. The exact table (names, ranges, defaults, units and choice order) is fixed by the Phase 1 PR and pinned by a contract test from then on; that PR is an "Escalate to Paul" item and waits for his yes.
+
+## Roadmap
+
+### Phase 0: scaffold (this PR)
+
+- The public repo, vision.md (with CPU budgets and the "Escalate to Paul" list), this plan, README, GPL-3.0-or-later, and the AURA and Slint pins.
+- A stereo pass-through effect with the identity `net.clisten4.vocade`, and its tests.
+- CI: Linux build, clippy, test, a CPU budget step in a release build and clap-validator; a universal macOS bundle validated on both slices; and the faceplate render job (a placeholder window for now).
+Done when: CI is green on both platforms and clap-validator passes.
+
+### Phase 1: DSP core, I/O and parameters
+
+- The I/O layout: main stereo input (the voice), a sidechain input (the optional carrier), a note input port (MIDI), stereo out.
+- The filter-bank vocoder with selectable band count, the envelope followers, and a first built-in carrier (saw, pulse and noise blend, sub, robot mode) playing from MIDI.
+- Carrier select (built-in or sidechain), dry/wet and output level.
+- The parameter table, with the parameter-ID contract test.
+- Tests: band selectivity, silence in gives silence out, click-free notes and band-count changes, finite and bounded output at every rate and block size, no allocations in `process`, state round-trip, and the CPU budgets in vision.md.
+Done when: the tests above pass in CI, the CPU budgets hold, and Paul has played it and likes the basic robot voice.
+
+### Phase 2: character and the full carrier
+
+- Formant shift, unvoiced pass-through, freeze, drive and dark tone.
+- Carrier unison, glide, polyphony and mono/legato.
+Done when: each stage has tests (freeze holds steady, formant shift moves energy by the set amount, the unvoiced path opens on noise and stays shut on vowels, drive stays bounded), the CPU budgets still hold, and Paul approves the character by ear.
+
+### Phase 3: faceplate and factory presets
+
+- The faceplate in the family look (black and grey metal, red LEDs): a band meter showing the vocoder's bands live, the carrier section, the character section and the output. **Held for Paul's visual sign-off; it never auto-merges.**
+- A handful (about six) of dark robotic factory presets, made fresh here, named by the factory for Paul to rename.
+Done when: Paul signs off the faceplate, and the presets load from the host's browser and pass clap-validator.
+
+### Phase 4: polish
+
+- Refinements Paul asks for after playing it in real work.
+- A release only if Paul asks for one.
+
+## Risks
+
+| Risk | What reduces it |
+|---|---|
+| A sidechain input is routed differently in every host | Test the sidechain carrier in Paul's DAW early in Phase 1; the built-in carrier keeps Vocade useful without it. |
+| Effect plus note input is less common than an instrument | Prove the note port with clap-validator and a real host in Phase 1, before the engine grows. |
+| CPU at 32 bands, chords and unison | Stated budgets measured in CI in a release build; coefficients computed off the per-sample path. |
+| Clicks on band-count changes, freeze and notes | Crossfades and smoothing, with tests that measure the largest sample step. |
+| Intelligibility versus character | Unvoiced pass-through and band count are the controls; Paul's ears decide the defaults. |
+| Borrowing from other products by accident | Written down in vision.md: no copied code, presets, names or web calls. |
+
+## Questions still open for Paul
+
+- **Polyphony:** should the built-in carrier play chords (proposed 8 voices) or one note at a time?
+- **Bands:** are 8, 12, 16, 24 and 32 the right choices, with 16 as the default?
+- **Robot mode:** which fixed pitch by default (proposed C2), and should it hold the last played note instead once MIDI stops?
+- **Sidechain carrier:** replace the built-in carrier when chosen, or blend the two?
+- **Stereo:** analyse the voice summed to mono (proposed), or keep left and right voices separate?
+- **CPU budgets:** are the proposed budgets in vision.md acceptable?
+- **Look:** is the family style (black and grey metal, red LEDs) right for Vocade, and what size should the faceplate be?
+- **Presets:** about six dark robotic factory presets, named by the factory for you to rename later?
+
+## Sources
+
+The vocoder design is the textbook channel vocoder: a matched pair of band-pass filter banks with envelope followers. Nothing here comes from another product's code or presets.

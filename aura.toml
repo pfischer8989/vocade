@@ -1,0 +1,18 @@
+[vendor]
+name = "cListen4"
+id = "clisten4"
+url = ""
+
+[[plugin]]
+name = "Vocade"
+bundle_id = "vocade-aura"
+crate = "vocade-aura"
+category = "effect"
+
+# Where `cargo aura install --clap` copies the plugin.
+# `dir` is the base; the CLAP format subdir is appended.
+# Env vars expand: %LOCALAPPDATA%, %COMMONPROGRAMFILES%, $HOME, …
+# Per-format full path: clap = "C:\\Program Files\\Common Files\\CLAP"
+# Env CLAPINS still overrides when set.
+[install]
+dir = "%LOCALAPPDATA%\\Programs\\Common"

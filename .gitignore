@@ -1,0 +1,5 @@
+/target
+*.clap
+.DS_Store
+.env
+.claude

@@ -1,0 +1,133 @@
+# Vocade — Vision
+
+> Agents: read this before every change. If a change doesn't serve the purpose below, or crosses a line under "Escalate to Paul", stop and escalate instead of shipping it.
+
+## Purpose
+
+Vocade is Paul's **vocoder**, made for dark, robotic voices in his "cognition" music. **Character over transparency:** it should sound like a machine speaking, gritty and dark, not like a clean, invisible studio vocoder. It is a CLAP plugin on [AURA](https://github.com/LX-Audiolabs/aura) with a Slint UI, played in a DAW.
+
+It is a personal instrument. Its sound is Paul's call.
+
+The work is carried out as small PRs, in the phases of [docs/vocade-plan.md](docs/vocade-plan.md).
+
+**Today:** the scaffold (Phase 0). The crate builds as a stereo audio effect that passes its input through unchanged and has no parameters yet. CI builds it, runs clippy and the tests, times it in a release build, validates the built `.clap` on Linux and on both slices of a universal macOS bundle, and renders the editor window, which is a plain placeholder until the faceplate pull request. Phase 1 (the DSP core, the I/O layout, the parameters and their tests) is next.
+
+## Inputs and outputs (Paul's decision)
+
+- **The voice (the modulator)** comes from the track's **main audio input**. It is what the vocoder listens to: its spectral envelope shapes the carrier.
+- **The carrier** is what the voice is printed onto. By default it is a **built-in carrier synth played by MIDI** through the plugin's note input. Optionally, the carrier comes from **another track through a sidechain (aux) audio input**.
+- **The output** is stereo, on the main output.
+
+The planned signal flow: voice (main in) → analysis filter bank → band envelopes → applied to the carrier (built-in synth from MIDI, or the sidechain input) through a matching synthesis filter bank → unvoiced pass-through, drive and dark tone → dry/wet → main out.
+
+## Inspiration, not imitation
+
+- **Vital (by Matt Tytel, GPLv3) and other products are references only**, for features and UX ideas. No code, presets, wavetables or names are copied from any of them, and no product's web services are ever called.
+- **No third-party trademarks or product names** in the plugin name, the UI, preset names, or docs outside a clearly labelled Inspiration section. This section is that section.
+- **Everything is written fresh** from public, textbook techniques (the channel vocoder is a 1930s idea and well documented).
+
+## Principles
+
+- **The sound is Paul's.** Agents never change how Vocade sounds or responds unless Paul asked for that change. Tests can prove a change is safe; only Paul's ears can prove it sounds right.
+- **Saved projects keep working.** These are a contract with every saved project and automation lane:
+  - parameter IDs, names, ranges, defaults, units and the order of choice lists;
+  - the plugin's identity and bus layouts (see "Identity").
+
+  They don't change without Paul's say. **A retired parameter ID is never reused.** Each parameter also has a stable text key.
+- **Real-time safe audio thread.** No allocation, locks, blocking I/O, logging or network in `process`. Output is always finite (no NaN or inf) and bounded. Size buffers in `init`/`reset`, never in `process`. Some AURA helpers allocate: audit each one before using it, and write it fresh here when it does.
+- **No latency.** A filter-bank vocoder needs none, and Vocade reports 0 unless Paul agrees otherwise.
+- **Stay on AURA's happy path.** CLAP first, Slint UI only, AURA's `cargo aura` tooling. If AURA is the problem, escalate.
+- **Small and boring beats clever.** Few dependencies, pinned versions: AURA at commit 1e7a78a (CI's `AURA_REF` and `Cargo.lock`), Slint `=1.18.1`, Rust edition 2024.
+- **Every change is tested.** CI builds the plugin, runs clippy and `cargo test`, and validates the built `.clap` on Linux and macOS. A behaviour change comes with a test for it.
+
+## Testing plan
+
+1. **Offline unit tests (CI, every PR).** `cargo test` with no audio device, DAW or network.
+   - **Inputs.** Voices, carriers and notes are generated in code and deterministic. There are no audio fixture files.
+   - **The vocoder** (from Phase 1).
+     - Silence in on the voice gives silence out (bar the dry path and the robot carrier's own level, as designed).
+     - A voice with energy in one band opens that band of the carrier and not its far neighbours.
+     - The built-in carrier sounds only while a note is held or robot mode is on; notes start and stop without clicks.
+     - The sidechain carrier is used when it is chosen, and a missing or silent sidechain gives silence, never noise or NaN.
+     - Freeze holds the band levels steady; the dry/wet mix at 0 passes the voice through unchanged.
+   - **The audio thread.**
+     - Output is finite and bounded across sample rates (44.1k–192k) and block sizes (1 to 4096 and past it).
+     - `process` makes no heap allocations; a counting allocator in the test asserts this.
+     - **CPU budgets:** see below.
+   - **Plugin contract.**
+     - State round-trip via `aura-test`.
+     - A parameter-ID contract test (from Phase 1): kept IDs keep their name, range, default, unit and choice order, IDs are never duplicated, and retired IDs stay absent.
+2. **Plugin validation (CI).** `clap-validator` runs headless on the built `.clap` on Linux and on both architectures of the universal macOS bundle. A check that can't run headless is skipped explicitly and listed, never silently.
+3. **Manual listening checks (Paul only).** Paul builds, installs and plays Vocade in his DAW. Agents never claim a listening check passed; they list what Paul should listen for in the PR.
+
+## CPU budgets
+
+CI times each case below at 48 kHz in blocks of 512 in a release build, prints the share of one core it takes, and fails the run past the "fails past" line, which sits above the budget because CI's shared runners are noisy. A budget is a promise to Paul about how heavy Vocade is in a project: **raising any budget or fail line needs Paul's yes**, and a change that goes over budget is optimised, not given a bigger budget.
+
+| Case | Budget | CI fails past | From |
+|---|---|---|---|
+| Scaffold: stereo pass-through | 1 % | 5 % | Phase 0 (now) |
+| Default patch: 16 bands, built-in carrier playing one note, no unison | 5 % | 15 % | Phase 1 |
+| Heaviest built-in patch: the most bands, eight carrier notes at full unison, every stage on | 25 % | 50 % | Phase 1–2 |
+| Sidechain carrier at the most bands, every stage on | 10 % | 25 % | Phase 1–2 |
+
+These are proposals for Paul to accept with the plan. Phase 1 states the measured figures next to them.
+
+## In scope (now)
+
+- The Phase 0 scaffold: these docs, the plan, the crate and build setup, CI, a pass-through plugin, and tests.
+
+The roadmap is in `docs/vocade-plan.md`: Phase 1 DSP core, I/O and parameters; Phase 2 character and the built-in carrier's full voice; Phase 3 the faceplate (held for Paul's sign-off) and factory presets; Phase 4 polish. Each later phase gets its own brief.
+
+## Out of scope
+
+- MPE and every plugin format but CLAP: no AU, VST3 or LV2, and no Cargo features for them.
+- Effects beyond the vocoder's own drive and tone (no reverb, delay or chorus).
+- Network code of any kind.
+
+## Public repo rules
+
+The repo is **public from day one**. So:
+
+- Commits use the author `Paul Fischer <5440865+pfischer8989@users.noreply.github.com>`.
+- PR descriptions and commit messages are plain summaries of the change.
+- Nothing committed, and no PR text or commit message, names machines or machine IDs, hostnames, local paths, relay or agent-infrastructure details, or any other repository of Paul's.
+- CI runs on GitHub-hosted runners only, never a self-hosted runner, with `permissions: contents: read`.
+- No tags, releases or announcements unless Paul asks.
+
+## Shipping rules (autonomous)
+
+- Agents work on `fm/` branches and open PRs; they do not push to `main`.
+- A PR may auto-merge when CI is green, the no-mistakes gate and review pass, and nothing under "Escalate to Paul" applies. **A faceplate PR never auto-merges.**
+- **Merging is not releasing.** Paul builds, installs and plays Vocade himself. Agents never install the plugin or touch his DAW or machines.
+- Agents read Paul's other repos only as references and never edit them.
+
+## Escalate to Paul (never auto-merge)
+
+- **ANY faceplate, look or character change:** colours, layout, texture, fonts, knob and LED style, the black-and-grey metal with red LEDs direction, the mockup itself, and the plugin's sonic character. Paul signs off every look change, and the faceplate PR waits for his visual sign-off.
+- **Sound or default changes Paul didn't explicitly ask for**, including tuning defaults and ranges.
+- **Anything that could break saved projects (param-ID and range contracts):**
+  - parameter IDs, names, ranges, defaults, units or choice order;
+  - reusing a retired ID;
+  - changes to `bundle_id`, `clap_id`, names, category, vendor, bus layouts or the note port.
+- **New dependencies** of any kind beyond AURA and Slint at their pins. Ask before adding one.
+- **CPU budget bumps:** raising any budget or fail line under "CPU budgets".
+- **Releases, tags and announcements**, running a release workflow, publishing artifacts outside CI, and sharing the plugin binaries.
+- **Making other repos public.**
+- **ANY network code.** No network on the audio thread, ever.
+- AURA or Slint version bumps, switching framework or format, or adding AU, VST3 or MPE.
+- Changes to how the plugin is built or installed (`Cargo.toml` dependency sources, `aura.toml`, `build.rs`) beyond what CI needs or the plan lists.
+- License changes, Apple Developer ID signing and notarization.
+- **Adding latency** Paul hasn't agreed to.
+- A change that conflicts with this vision, or an agent that's stuck.
+
+## Identity
+
+The plugin's identity. It is part of the saved-project contract above and changes only with Paul's say.
+
+- Plugin name "Vocade"; the installed bundle is `Vocade.clap`.
+- `clap_id` `net.clisten4.vocade`. The macOS bundle's `CFBundleIdentifier` is the same string.
+- `bundle_id` and crate name `vocade-aura`.
+- Vendor "cListen4" (`aura.toml` vendor id `clisten4`).
+- License GPL-3.0-or-later.
+- Category Effect. Today: stereo audio in and out. From Phase 1, as Paul decided: the main stereo input (the voice), a sidechain input (the optional carrier), a note input port (MIDI, playing the built-in carrier), and stereo out. Phase 1 fixes these, and after that they are part of the contract.
