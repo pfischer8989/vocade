@@ -1,0 +1,41 @@
+[package]
+name = "vocade-aura"
+version = "0.1.0"
+authors = ["cListen4"]
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Vocade — a dark, robotic vocoder, a CLAP plugin on AURA"
+publish = false
+
+# Standalone package (not a member of the AURA framework workspace).
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "lib"]
+
+[features]
+default = ["clap"]
+clap = ["lx-aura/clap"]
+vst3 = ["lx-aura/vst3"]
+lv2 = ["lx-aura/lv2"]
+
+# AURA and Slint are pinned: AURA by the commit CI checks out next to this
+# repository (../aura, AURA_REF in .github/workflows/ci.yml) and Cargo.lock,
+# Slint exactly. The editor crates are here from the start so the faceplate
+# phase adds no dependency; the scaffold does not use them yet.
+[dependencies]
+lx-aura = { path = "../aura/crates/aura" }
+lx-aura-editor = { path = "../aura/crates/aura-editor", default-features = false, features = ["backend-femtovg-wgpu"] }
+slint = { version = "=1.18.1", default-features = false, features = ["std", "raw-window-handle-06", "compat-1-2"] }
+
+[build-dependencies]
+lx-aura-build = { path = "../aura/crates/aura-build" }
+
+# One codegen unit for the plugin lets the compiler inline across the whole
+# audio path. It does not change the floating-point results: Rust never
+# reassociates or fuses float maths.
+[profile.release.package.vocade-aura]
+codegen-units = 1
+
+[dev-dependencies]
+lx-aura-test = { path = "../aura/crates/aura-test" }
