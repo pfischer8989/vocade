@@ -97,7 +97,7 @@ The roadmap is in `docs/vocade-plan.md`: Phase 1 DSP core, I/O and parameters; P
 The repo is **public from day one**. So:
 
 - Commits use the author `Paul Fischer <5440865+pfischer8989@users.noreply.github.com>`.
-- PR descriptions and commit messages are plain summaries of the change.
+- PR descriptions and commit messages are plain summaries of the change. No commit on `main` names the agent pipeline; review fix-up commits get plain titles such as `fix: ...` or `docs: ...` (Paul decided).
 - Nothing committed, and no PR text or commit message, names machines or machine IDs, hostnames, local paths, relay or agent-infrastructure details, or any other repository of Paul's.
 - CI runs on GitHub-hosted runners only, never a self-hosted runner, with `permissions: contents: read`.
 - No tags, releases or announcements unless Paul asks.
