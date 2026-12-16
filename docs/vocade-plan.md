@@ -1,9 +1,9 @@
 # Vocade plan: a dark, robotic vocoder
 
-A phased plan for Vocade, Paul's vocoder for dark robotic voices in his "cognition" music: a CLAP plugin on AURA and Slint, in the family look of black and grey metal with red LEDs. Character over transparency. The factory proposes the sound and the look; Paul approves the look, and the faceplate waits for his sign-off.
+A phased plan for Vocade, Paul's vocoder for dark robotic voices in his "cognition" music: a CLAP plugin on AURA and Slint, in black with emerald green LEDs and accents. Character over transparency. The factory proposes the sound and the look; Paul approves the look, and the faceplate waits for his sign-off.
 
 **The short version:**
-A filter-bank (channel) vocoder with a selectable number of bands. The voice comes in on the main input; the carrier is a built-in synth played by MIDI, or another track through the sidechain input. The built-in carrier blends saw, pulse and noise, adds a sub octave and unison, and has a "robot" mode that holds a fixed pitch when no MIDI plays. Around it: formant shift, unvoiced (sibilance) pass-through, freeze, drive and dark tone shaping, and a dry/wet mix. A handful of dark robotic factory presets. Phase 1 builds the DSP core, the I/O layout, the parameters and their tests.
+A filter-bank (channel) vocoder with a selectable number of bands. The voice comes in on the main input; the carrier is a built-in synth played by MIDI, or another track through the sidechain input. The built-in carrier plays chords of up to 8 voices, blends saw, pulse and noise, adds a sub octave and unison, and has a "robot" mode that holds a fixed pitch (default C2) when no MIDI plays. A chosen sidechain carrier replaces the built-in one. Around it: formant shift, unvoiced (sibilance) pass-through, freeze, drive and dark tone shaping, and a dry/wet mix. A handful of dark robotic factory presets. Phase 1 builds the DSP core, the I/O layout, the parameters and their tests.
 
 ## Decisions from Paul
 
@@ -12,9 +12,12 @@ A filter-bank (channel) vocoder with a selectable number of bands. The voice com
 | Name and identity | Vocade. Vendor cListen4, CLAP id `net.clisten4.vocade`, GPL-3.0-or-later. |
 | Stack | Rust 2024, AURA pinned at commit 1e7a78a, Slint `=1.18.1`, CLAP only. |
 | Voice (modulator) | The track's main audio input. |
-| Carrier | A built-in carrier synth played by MIDI, plus an optional sidechain carrier from another track (an aux audio input). |
+| Carrier | A built-in carrier synth played by MIDI, plus an optional sidechain carrier from another track (an aux audio input). When the sidechain carrier is chosen, it replaces the built-in carrier; the two are never blended. |
+| Polyphony | The built-in carrier plays chords: 8 voices, with a mono/legato option. |
+| Bands | 8, 12, 16, 24 or 32 bands, with 16 as the default. |
+| Robot mode | A fixed pitch, C2 by default. |
 | Goal | Dark robotic voices. Character over transparency. |
-| Look | The family style: black and grey metal with red LEDs, unless Paul says otherwise. The faceplate PR never auto-merges; it waits for Paul's visual sign-off. |
+| Look | Black and emerald green: a black faceplate with emerald green LEDs and accents. The faceplate PR never auto-merges; it waits for Paul's visual sign-off. |
 | Repo | Public from day one. Plain PR and commit text; no machine names, paths, relay details or other repo names; GitHub-hosted CI with read-only permissions; no tags or releases unless Paul asks. |
 | References | Vital and other products are references only: no code, presets, names or web calls are copied or used. |
 
@@ -28,7 +31,7 @@ A vocoder that sounds like a machine thinking out loud. The aim is not the clean
 
 - **Analysis:** the voice (main input, summed to mono for analysis) runs through a bank of band-pass filters spread on a log scale across about 80 Hz to 12 kHz. Each band's level is followed by an envelope follower with its own attack and release.
 - **Synthesis:** the carrier runs through a matching bank. Each carrier band is scaled by the voice's level in the same band, and the bands are summed.
-- **Bands:** selectable, proposed 8, 12, 16, 24 or 32, default 16. Fewer bands are grittier and more robotic; more are clearer. Changing the band count crossfades so it never clicks.
+- **Bands:** selectable, 8, 12, 16, 24 or 32, default 16 (Paul decided). Fewer bands are grittier and more robotic; more are clearer. Changing the band count crossfades so it never clicks.
 - **Filters:** 4th-order band-passes (two cascaded 2-pole sections) per band, written fresh here. Coefficients are worked out in `init`/`reset` and when a parameter moves, never by allocating.
 - **Envelope followers:** attack and release controls (a "reaction" pair), with a fast default for speech.
 - **Stereo:** the carrier and output are stereo. Unison spreads the built-in carrier across the field; a stereo sidechain carrier keeps its own image.
@@ -41,9 +44,9 @@ A vocoder that sounds like a machine thinking out loud. The aim is not the clean
 | Wave blend | Saw, pulse (with width) and noise, blended. Band-limited oscillators, so high notes don't alias. |
 | Sub | A sine or square an octave down, mixed in. |
 | Unison | 1 to 7 detuned copies, spread across the stereo field, kept at the same loudness. |
-| Robot mode | With no MIDI playing, the carrier holds a fixed pitch (a Robot Pitch control), so the voice speaks in a monotone with nothing to play. A held note takes over. |
+| Robot mode | With no MIDI playing, the carrier holds a fixed pitch (a Robot Pitch control, default C2, as Paul decided), so the voice speaks in a monotone with nothing to play. A held note takes over. |
 | Glide | A short portamento between notes. |
-| Polyphony | Proposed 8 voices for chords, with a mono/legato option. |
+| Polyphony | 8 voices for chords, with a mono/legato option (Paul decided). |
 
 ### Character and shaping
 
@@ -93,7 +96,7 @@ Done when: CI is green on both platforms and clap-validator passes.
 
 - The I/O layout: main stereo input (the voice), a sidechain input (the optional carrier), a note input port (MIDI), stereo out.
 - The filter-bank vocoder with selectable band count, the envelope followers, and a first built-in carrier (saw, pulse and noise blend, sub, robot mode) playing from MIDI.
-- Carrier select (built-in or sidechain), dry/wet and output level.
+- Carrier select (built-in or sidechain; the sidechain replaces the built-in carrier, never blends with it), dry/wet and output level.
 - The parameter table, with the parameter-ID contract test.
 - Tests: band selectivity, silence in gives silence out, click-free notes and band-count changes, finite and bounded output at every rate and block size, no allocations in `process`, state round-trip, and the CPU budgets in vision.md.
 Done when: the tests above pass in CI, the CPU budgets hold, and Paul has played it and likes the basic robot voice.
@@ -106,7 +109,7 @@ Done when: each stage has tests (freeze holds steady, formant shift moves energy
 
 ### Phase 3: faceplate and factory presets
 
-- The faceplate in the family look (black and grey metal, red LEDs): a band meter showing the vocoder's bands live, the carrier section, the character section and the output. **Held for Paul's visual sign-off; it never auto-merges.**
+- The faceplate in Vocade's look (black, with emerald green LEDs and accents): a band meter showing the vocoder's bands live, the carrier section, the character section and the output. **Held for Paul's visual sign-off; it never auto-merges.**
 - A handful (about six) of dark robotic factory presets, made fresh here, named by the factory for Paul to rename.
 Done when: Paul signs off the faceplate, and the presets load from the host's browser and pass clap-validator.
 
@@ -128,13 +131,9 @@ Done when: Paul signs off the faceplate, and the presets load from the host's br
 
 ## Questions still open for Paul
 
-- **Polyphony:** should the built-in carrier play chords (proposed 8 voices) or one note at a time?
-- **Bands:** are 8, 12, 16, 24 and 32 the right choices, with 16 as the default?
-- **Robot mode:** which fixed pitch by default (proposed C2), and should it hold the last played note instead once MIDI stops?
-- **Sidechain carrier:** replace the built-in carrier when chosen, or blend the two?
 - **Stereo:** analyse the voice summed to mono (proposed), or keep left and right voices separate?
 - **CPU budgets:** are the proposed budgets in vision.md acceptable?
-- **Look:** is the family style (black and grey metal, red LEDs) right for Vocade, and what size should the faceplate be?
+- **Faceplate size:** what size should the faceplate be?
 - **Presets:** about six dark robotic factory presets, named by the factory for you to rename later?
 
 ## Sources
