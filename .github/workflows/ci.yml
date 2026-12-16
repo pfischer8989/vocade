@@ -157,12 +157,15 @@ jobs:
           echo "$(dirname "$bin")" >> "$GITHUB_PATH"
 
       - name: clap-validator (headless)
-        # Runs with no display and skips nothing. Any test that has to be
-        # skipped goes in an --exclude here and in the README.
+        # Runs with no display. Any test that has to be skipped goes in an
+        # --exclude here, in the macOS steps and in the README.
+        # param-conversions: the pinned validator divides by the parameter
+        # count, so it crashes on a plugin with no parameters. Drop this
+        # exclude when Phase 1 adds the parameter table.
         working-directory: .
         run: |
           clap-validator --version
-          clap-validator validate "$RUNNER_TEMP/clap/Vocade.clap"
+          clap-validator validate --exclude '^param-conversions$' "$RUNNER_TEMP/clap/Vocade.clap"
 
   macos:
     # Builds Vocade.clap for macOS as a universal (arm64 + x86_64) bundle
@@ -235,7 +238,7 @@ jobs:
         working-directory: .
         run: |
           clap-validator --version
-          clap-validator validate "$RUNNER_TEMP/clap/Vocade.clap"
+          clap-validator validate --exclude '^param-conversions$' "$RUNNER_TEMP/clap/Vocade.clap"
 
       - name: clap-validator (x86_64 under Rosetta)
         # Loads the x86_64 slice in an x86_64 validator process. Skipped, with
@@ -247,7 +250,7 @@ jobs:
             exit 0
           fi
           arch -x86_64 "$(command -v clap-validator)" validate --in-process \
-            "$RUNNER_TEMP/clap/Vocade.clap"
+            --exclude '^param-conversions$' "$RUNNER_TEMP/clap/Vocade.clap"
 
       - name: Zip the bundle
         run: |

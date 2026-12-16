@@ -36,10 +36,13 @@ Every pull request and push to `main` runs:
 
 - **test** (Linux): build, clippy, `cargo test`, the CPU budget tests in a
   release build (vision.md, "CPU budgets"), a release `Vocade.clap`, and
-  clap-validator on it, with no tests skipped.
+  clap-validator on it. One test is skipped: `param-conversions`, because the
+  pinned validator crashes (divides by zero) on a plugin with no parameters.
+  The skip goes when Phase 1 adds the parameter table.
 - **macos**: `cargo test`, the CPU budget tests in a release build, a
   universal (arm64 and x86_64) `Vocade.clap` built by
-  `tools/package-macos.sh`, clap-validator on both slices, and the zipped
+  `tools/package-macos.sh`, clap-validator on both slices (with the same
+  skip), and the zipped
   bundle as an artifact.
 - **faceplate**: renders `ui/main.slint` headless with the pinned
   `slint-viewer` and uploads the PNGs.
