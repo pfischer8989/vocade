@@ -57,7 +57,7 @@ A vocoder that sounds like a machine thinking out loud. The aim is not the clean
 
 ### Signal flow as Mermaid
 
-```
+```mermaid
 flowchart LR
   VOICE[Voice: main input] --> ANA[Analysis bank: 8 to 32 bands]
   ANA --> ENV[Band envelopes]

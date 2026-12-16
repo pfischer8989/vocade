@@ -16,8 +16,6 @@ crate-type = ["cdylib", "lib"]
 [features]
 default = ["clap"]
 clap = ["lx-aura/clap"]
-vst3 = ["lx-aura/vst3"]
-lv2 = ["lx-aura/lv2"]
 
 # AURA and Slint are pinned: AURA by the commit CI checks out next to this
 # repository (../aura, AURA_REF in .github/workflows/ci.yml) and Cargo.lock,

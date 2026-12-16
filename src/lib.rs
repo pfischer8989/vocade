@@ -288,9 +288,3 @@ mod tests {
 
 #[cfg(feature = "clap")]
 aura::export!(Vocade);
-
-#[cfg(feature = "vst3")]
-aura::export_vst3!(Vocade);
-
-#[cfg(feature = "lv2")]
-aura::export_lv2!(Vocade);

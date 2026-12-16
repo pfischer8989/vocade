@@ -9,10 +9,10 @@ bundle_id = "vocade-aura"
 crate = "vocade-aura"
 category = "effect"
 
-# Where `cargo aura install --clap|--vst3|--lv2` copies artifacts.
-# `dir` is the base; format subdirs CLAP / VST3 / LV2 are appended.
+# Where `cargo aura install --clap` copies the plugin.
+# `dir` is the base; the CLAP format subdir is appended.
 # Env vars expand: %LOCALAPPDATA%, %COMMONPROGRAMFILES%, $HOME, …
 # Per-format full path: clap = "C:\\Program Files\\Common Files\\CLAP"
-# Env CLAPINS / VST3INS still override when set.
+# Env CLAPINS still overrides when set.
 [install]
 dir = "%LOCALAPPDATA%\\Programs\\Common"

@@ -1,7 +1,5 @@
 /target
 *.clap
-*.vst3
-*.lv2
 .DS_Store
 .env
 .claude

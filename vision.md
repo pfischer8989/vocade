@@ -81,7 +81,7 @@ The roadmap is in `docs/vocade-plan.md`: Phase 1 DSP core, I/O and parameters; P
 
 ## Out of scope
 
-- MPE, AU and VST3. The off-by-default `vst3` and `lv2` Cargo features stay unbuilt and unvalidated.
+- MPE and every plugin format but CLAP: no AU, VST3 or LV2, and no Cargo features for them.
 - Effects beyond the vocoder's own drive and tone (no reverb, delay or chorus).
 - Network code of any kind.
 
