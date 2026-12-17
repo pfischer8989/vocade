@@ -24,8 +24,9 @@
 //!   stop following until it is let go, then carry on from the held levels
 //!   at the Attack and Release times. A band-count change while frozen
 //!   starts the new bank from the held levels. After a reset (a project
-//!   opened, the host restarting the plugin) there are no levels to hold,
-//!   so Freeze, on at the reset, first catches the voice: the envelope
+//!   opened, the host restarting the plugin), or with Freeze turned on
+//!   while the bands are silent (by hand, automation or a preset), there
+//!   are no levels to hold, so Freeze first catches the voice: the envelope
 //!   followers follow it at the Attack and Release times until the sum of
 //!   every band's envelope has stayed above 0.01 (about −40 dB, summed) for
 //!   the Attack time plus 5 ms, and then hold, inside the first sound
@@ -363,8 +364,9 @@ pub(crate) struct Vocoder {
     formant_target: f32,
     /// True while freeze holds the band levels.
     freeze: bool,
-    /// True from a reset until Freeze, on at the reset, has caught the
-    /// voice; cleared by any piece processed with Freeze off.
+    /// True from a reset, or from Freeze turned on over silent bands, until
+    /// Freeze has caught the voice; cleared by any piece processed with
+    /// Freeze off.
     catching: bool,
     /// While catching, how many samples in a row the summed band level has
     /// been above [`CATCH_LEVEL`].
@@ -433,8 +435,14 @@ impl Vocoder {
     }
 
     /// Holds the band levels while `on`, and lets them follow the voice
-    /// again when not.
+    /// again when not. Turned on while the bands are below [`CATCH_LEVEL`],
+    /// summed, there is nothing to hold, so it catches the next sound first.
     pub(crate) fn set_freeze(&mut self, on: bool) {
+        if on && !self.freeze {
+            let level: f32 = self.banks[self.live].envelope.iter().sum();
+            self.catching = level <= CATCH_LEVEL;
+            self.caught = 0;
+        }
         self.freeze = on;
     }
 

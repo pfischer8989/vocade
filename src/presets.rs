@@ -92,8 +92,9 @@ const LOW_MACHINE: [(u32, f64); 25] = [
     (901, 0.0),   // Output Level, dB
 ];
 
-/// A frozen drone: Freeze on, so it holds the first sound it hears as a
-/// sustained machine vowel, on five detuned copies of robot mode's C2,
+/// A frozen drone: Freeze on, so loaded over silence it holds the first
+/// sound it hears as a sustained machine vowel (loaded mid-sound, it holds
+/// that sound), on five detuned copies of robot mode's C2,
 /// driven hard and darkened, with the lows lifted. 24 bands, a slow release.
 const FROZEN_DRONE: [(u32, f64); 25] = [
     (100, 3.0),   // Bands: 24
@@ -435,5 +436,32 @@ mod tests {
             assert!(peak(&a) > 0.001, "{}: silent", preset.name);
             assert_eq!(a, b, "{}: the reopened preset sounds different", preset.name);
         }
+    }
+
+    /// Frozen Drone loaded from the browser into a running instance that
+    /// has gone quiet catches the next sound and holds it: the held levels
+    /// are not silence, they stay put once the voice stops, and the frozen
+    /// sound keeps playing. Holding the silent levels it was loaded over
+    /// would play nothing.
+    #[test]
+    fn frozen_drone_loaded_over_silence_holds_the_next_sound() {
+        let drone = FACTORY_PRESETS.iter().find(|p| p.key == "frozen-drone").expect("Frozen Drone is a preset");
+        let robot = FACTORY_PRESETS.iter().find(|p| p.key == "robot-voice").expect("Robot Voice is a preset");
+        let silent = [vec![0.0; LEN], vec![0.0; LEN]];
+        let carrier = sidechain(LEN, REPORT_RATE);
+        let mut rig = Rig::new(REPORT_RATE, BLOCK, |p| assert!(apply_factory_preset(p, robot)));
+        rig.run(&spoken_voice(LEN, REPORT_RATE), &carrier, BLOCK);
+        rig.run(&silent, &carrier, BLOCK);
+        let quiet: f32 = rig.state().vocoder.envelopes().iter().sum();
+        assert!(quiet < 1e-3, "the bands did not go quiet: {quiet}");
+
+        assert!(apply_factory_preset(&rig.params, drone), "Frozen Drone did not load");
+        let vowel = buzz(LEN, 120.0, REPORT_RATE);
+        rig.run(&[vowel.clone(), vowel], &carrier, BLOCK);
+        let held = rig.state().vocoder.envelopes();
+        assert!(held.iter().sum::<f32>() > 0.05, "Frozen Drone held silence: {held:?}");
+        let after = rig.run(&silent, &carrier, BLOCK);
+        assert_eq!(rig.state().vocoder.envelopes(), held, "the held levels moved once the voice stopped");
+        assert!(peak(&after) > 1e-3, "the frozen sound is silent");
     }
 }
