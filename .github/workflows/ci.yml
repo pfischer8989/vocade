@@ -35,10 +35,10 @@ env:
 
 jobs:
   faceplate:
-    # Renders ui/main.slint headless with `slint-viewer --screenshot` and
-    # uploads the PNGs, so the look can be reviewed without building the
-    # plugin. For now ui/main.slint is a placeholder; the faceplate comes in
-    # its own pull request, held for Paul's visual sign-off.
+    # Renders the faceplate (ui/main.slint) headless with
+    # `slint-viewer --screenshot`, in each state in tools/faceplate/, checks
+    # every image is a PNG of the faceplate's size, and uploads them, so the
+    # look can be reviewed without building the plugin.
     runs-on: ubuntu-latest
     steps:
       - name: Check out vocade

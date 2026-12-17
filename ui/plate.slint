@@ -1,0 +1,88 @@
+// The faceplate's shared state and its look.
+//
+// Plate holds what the plugin shows (src/editor.rs fills it once a frame)
+// and carries the controls' edits back to it. Look is the palette: black,
+// with emerald green LEDs and accents.
+
+export global Plate {
+    // Each parameter's position from 0 to 1, and its value as text, at its
+    // slot (see slot below).
+    in-out property <[float]> norm;
+    in-out property <[string]> text;
+
+    // The band meter: how many bands the vocoder plays, and each band's
+    // level as a height from 0 to 1.
+    in-out property <int> band-count: 16;
+    in-out property <[float]> band-levels;
+
+    // The output meter: each channel's level as a height from 0 to 1.
+    in-out property <float> out-left;
+    in-out property <float> out-right;
+
+    // A control's edit of parameter `id`, as one gesture: begin, any number
+    // of sets (a position from 0 to 1), end. reset-param puts it back to
+    // its default.
+    callback begin-edit(int);
+    callback set-edit(int, float);
+    callback end-edit(int);
+    callback reset-param(int);
+
+    // Where parameter `id` lives in norm and text: 16 slots for each of the
+    // four sections (vocoder 100-199, carrier 200-299, character 300-399,
+    // output 900-999), then the ID's last two digits. src/editor.rs asks
+    // this for each parameter's slot when it builds the faceplate.
+    public pure function slot(id: int) -> int {
+        return (id >= 900 ? 48 : (floor(id / 100) - 1) * 16) + mod(id, 100);
+    }
+
+    // Parameter `id`'s position, from 0 to 1.
+    public pure function norm-of(id: int) -> float {
+        return norm[slot(id)];
+    }
+
+    // Parameter `id`'s value as text.
+    public pure function text-of(id: int) -> string {
+        return text[slot(id)];
+    }
+
+    // Moves parameter `id` to `position` as a gesture of its own.
+    public function set-once(id: int, position: float) {
+        begin-edit(id);
+        set-edit(id, position);
+        end-edit(id);
+    }
+}
+
+export global Look {
+    // The faceplate and its panels.
+    out property <color> body: #050706;
+    out property <color> panel: #0b0f0d;
+    out property <color> panel-edge: #1a2420;
+    out property <color> well: #020403;
+    out property <color> well-edge: #15201b;
+
+    // Emerald green: lit LEDs, the accents, and an LED that is off.
+    out property <color> emerald: #19d38a;
+    out property <color> emerald-bright: #6dfbbd;
+    out property <color> emerald-deep: #0b7a4f;
+    out property <color> emerald-glow: #19d38a80;
+    out property <color> led-off: #0f2a1f;
+
+    // A level past full scale on the output meter.
+    out property <color> over: #ff4d4d;
+
+    // Text.
+    out property <color> title: #d8efe4;
+    out property <color> label: #8fb3a2;
+    out property <color> value: #7fe8bb;
+    out property <color> faint: #4d665a;
+
+    // Knob bodies.
+    out property <color> knob-top: #232b28;
+    out property <color> knob-bottom: #0c0f0e;
+    out property <color> knob-edge: #2e3a35;
+
+    out property <length> label-size: 10px;
+    out property <length> value-size: 11px;
+    out property <length> title-size: 11px;
+}

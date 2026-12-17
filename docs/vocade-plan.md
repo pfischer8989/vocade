@@ -168,7 +168,7 @@ None of them clips on a voice at a typical level (peaking near −5 dBFS) with a
 
 - The public repo, vision.md (with CPU budgets and the "Escalate to Paul" list), this plan, README, GPL-3.0-or-later, and the AURA and Slint pins.
 - A stereo pass-through effect with the identity `net.clisten4.vocade`, and its tests.
-- CI: Linux build, clippy, test, a CPU budget step in a release build and clap-validator; a universal macOS bundle validated on both slices; and the faceplate render job (a placeholder window for now).
+- CI: Linux build, clippy, test, a CPU budget step in a release build and clap-validator; a universal macOS bundle validated on both slices; and the faceplate render job (a placeholder window until the Phase 3 faceplate).
 Done when: CI is green on both platforms and clap-validator passes.
 
 ### Phase 1: DSP core, I/O and parameters
@@ -211,7 +211,7 @@ Done when: Paul signs off the faceplate, and the presets load from the host's br
 ## Questions still open for Paul
 
 - **CPU budgets:** are the proposed budgets in vision.md acceptable?
-- **Faceplate size:** what size should the faceplate be?
+- **Faceplate size:** the faceplate pull request proposes one fixed size, 1000 × 620 logical pixels. Is that right?
 - **Presets:** the six factory presets above are named by the factory: which names would you like instead?
 
 ## Sources
