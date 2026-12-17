@@ -66,6 +66,11 @@ const OUTPUT_TOP_DB: f32 = 6.0;
 /// a second on the output meter at 60 frames a second.
 const FALL: f32 = 0.5 / 66.0;
 
+/// How many frames with no new band levels before the band meter counts as
+/// stopped and starts to fall: about 250 ms at 60 frames a second, longer
+/// than the gap between two 8192-sample blocks at 44.1 kHz.
+const BAND_STALE_FRAMES: u32 = 15;
+
 /// `level` (linear) as a height from 0 to 1 on a meter from `floor_db` to
 /// `top_db`.
 fn meter_height(level: f32, floor_db: f32, top_db: f32) -> f32 {
@@ -132,19 +137,28 @@ fn shown_params(params: &VocadeParams, slot_of: impl Fn(u32) -> i32) -> Vec<Show
 }
 
 /// What the faceplate keeps from frame to frame: the parameters it shows,
-/// found when it is first built, and the band meter's last publish it
-/// showed.
+/// found when it is first built, the band meter's last publish it showed,
+/// and how many frames have passed since.
 #[derive(Default)]
 struct Frames {
     table: OnceLock<Arc<Vec<Shown>>>,
     seen: AtomicU32,
+    quiet: AtomicU32,
 }
 
 impl Frames {
-    /// Whether the band levels were published since the last call.
-    fn fresh_bands(&self, meters: &Meters) -> bool {
+    /// Called once a frame: how many frames have passed since the band
+    /// levels were last published, 0 when they were published since the
+    /// last call.
+    fn quiet_frames(&self, meters: &Meters) -> u32 {
         let now = meters.publishes();
-        self.seen.swap(now, Ordering::Relaxed) != now
+        let quiet = if self.seen.swap(now, Ordering::Relaxed) == now {
+            self.quiet.load(Ordering::Relaxed).saturating_add(1)
+        } else {
+            0
+        };
+        self.quiet.store(quiet, Ordering::Relaxed);
+        quiet
     }
 }
 
@@ -169,6 +183,7 @@ fn build(host: Host, frames: &Frames) -> AppWindow {
         Arc::new(shown_params(&host.params, |id| i32::try_from(id).map_or(-1, |id| plate.invoke_slot(id))))
     }));
     frames.seen.store(host.params.meters.publishes(), Ordering::Relaxed);
+    frames.quiet.store(0, Ordering::Relaxed);
 
     let mut norm = vec![0.0; SLOTS];
     let mut text = vec![SharedString::new(); SLOTS];
@@ -244,17 +259,21 @@ fn sync(ui: &AppWindow, params: &VocadeParams, frames: &Frames) {
     for &p in frames.table.get().map_or(&[][..], |table| table.as_slice()) {
         show(ui, params, p);
     }
-    sync_meters(ui, &params.meters, frames.fresh_bands(&params.meters));
+    sync_meters(ui, &params.meters, frames.quiet_frames(&params.meters));
 }
 
-/// Band `band`'s column a frame on from `now`: the published level when
-/// `fresh` levels came since the last frame, or falling towards silence
-/// when nothing has published (the plugin bypassed, suspended or stopped).
-fn band_height(now: f32, band: usize, meters: &Meters, fresh: bool) -> f32 {
+/// Band `band`'s column a frame on from `now`, `quiet` frames after the
+/// band levels were last published: the published level when they came
+/// since the last frame, held through a short gap between blocks, and
+/// falling towards silence once nothing has published for
+/// [`BAND_STALE_FRAMES`] (the plugin bypassed, suspended or stopped).
+fn band_height(now: f32, band: usize, meters: &Meters, quiet: u32) -> f32 {
     if band >= meters.band_count() {
         0.0
-    } else if fresh {
+    } else if quiet == 0 {
         meter_height(meters.band_level(band), BAND_FLOOR_DB, BAND_TOP_DB)
+    } else if quiet < BAND_STALE_FRAMES {
+        now
     } else {
         (now - FALL).max(0.0)
     }
@@ -262,14 +281,14 @@ fn band_height(now: f32, band: usize, meters: &Meters, fresh: bool) -> f32 {
 
 /// Brings the band meter and the output meter up to date.
 #[allow(clippy::float_cmp)]
-fn sync_meters(ui: &AppWindow, meters: &Meters, fresh: bool) {
+fn sync_meters(ui: &AppWindow, meters: &Meters, quiet: u32) {
     let count = meters.band_count();
     if count > 0 {
         ui.set_band_count(i32::try_from(count).unwrap_or(0));
     }
     let levels = ui.get_band_levels();
     for band in 0..MAX_BANDS {
-        let height = band_height(levels.row_data(band).unwrap_or(0.0), band, meters, fresh);
+        let height = band_height(levels.row_data(band).unwrap_or(0.0), band, meters, quiet);
         if levels.row_data(band) != Some(height) {
             levels.set_row_data(band, height);
         }
@@ -403,36 +422,45 @@ mod tests {
         assert!(shown_params(&params, |_| i32::try_from(SLOTS).unwrap()).is_empty());
     }
 
-    /// With nothing published since the last frame, the band columns fall
-    /// to silence; a new publish puts them back at the band levels.
+    /// A steady band holds through the short gaps between blocks (one
+    /// 8192-sample block at 44.1 kHz is about 11 frames at 60 frames a
+    /// second); once nothing has published for about 250 ms it falls to
+    /// silence, and a new publish puts it back at the band's level at once.
     #[test]
     #[allow(clippy::float_cmp)]
-    fn the_band_meter_falls_when_nothing_publishes() {
+    fn the_band_meter_falls_only_once_nothing_publishes() {
         let meters = Meters::default();
         let frames = Frames::default();
-        assert!(!frames.fresh_bands(&meters));
+        let mut now = 0.0;
+        let frame = |now: f32| band_height(now, 0, &meters, frames.quiet_frames(&meters));
 
         // Full scale: above the top of the band meter.
         meters.publish_bands(&[1.0; 4]);
-        assert!(frames.fresh_bands(&meters));
-        let mut now = band_height(0.0, 0, &meters, true);
+        now = frame(now);
         assert_eq!(now, 1.0);
-        assert_eq!(band_height(0.5, 4, &meters, true), 0.0, "a band the vocoder does not play");
+        assert_eq!(band_height(0.5, 4, &meters, 0), 0.0, "a band the vocoder does not play");
+
+        for _ in 0..5 {
+            for _ in 0..11 {
+                now = frame(now);
+                assert_eq!(now, 1.0, "a steady band dipped between two blocks");
+            }
+            meters.publish_bands(&[1.0; 4]);
+            now = frame(now);
+            assert_eq!(now, 1.0);
+        }
 
         let mut frames_to_silence = 0;
         while now > 0.0 {
-            let fresh = frames.fresh_bands(&meters);
-            assert!(!fresh);
-            let next = band_height(now, 0, &meters, fresh);
-            assert!(next < now);
-            now = next;
+            now = frame(now);
             frames_to_silence += 1;
             assert!(frames_to_silence < 1000, "the band meter never falls to silence");
         }
-        assert_eq!(band_height(now, 0, &meters, frames.fresh_bands(&meters)), 0.0);
+        assert!(frames_to_silence > 15, "the band meter fell within {frames_to_silence} frames, before it went stale");
+        assert_eq!(frame(now), 0.0);
 
         meters.publish_bands(&[1.0; 4]);
-        assert_eq!(band_height(now, 0, &meters, frames.fresh_bands(&meters)), 1.0);
+        assert_eq!(frame(now), 1.0);
     }
 
     /// A control's edit reaches the parameter, and the faceplate shows what
