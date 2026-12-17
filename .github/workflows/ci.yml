@@ -19,9 +19,14 @@ env:
   # Cargo.lock, and only with Paul's yes (vision.md).
   AURA_REPO: LX-Audiolabs/aura
   AURA_REF: 1e7a78a1ebf50d24b0af4c91398d0c1aa4b42948
-  CLAP_VALIDATOR_VERSION: "0.4.1"
-  CLAP_VALIDATOR_ASSET: clap-validator-0.4.1-127-g152b982-ubuntu-22.04.zip
-  CLAP_VALIDATOR_ASSET_MACOS: clap-validator-0.4.1-127-g152b982-macos-universal.zip
+  # clap-validator is built from source at a pinned commit: the 0.4.1 release
+  # binaries (0.4.1-127-g152b982) deadlock in preset-discovery-crawl and
+  # preset-discovery-load on any plugin with two or more presets bundled in
+  # the plugin, which Vocade's factory presets are. 91ee840 is that release
+  # plus the upstream fix ("Fix deadlock in the preset discovery metadata
+  # receiver"). Go back to a release binary once one includes the fix.
+  CLAP_VALIDATOR_GIT: https://github.com/free-audio/clap-validator
+  CLAP_VALIDATOR_REV: 91ee84082fdb4aeb1d8cdc96a285a886333ca895
   # The faceplate screenshots use the official slint-viewer of the pinned Slint
   # version (Cargo.toml: slint =1.18.1). Bump both together.
   SLINT_VIEWER_VERSION: "1.18.1"
@@ -146,15 +151,9 @@ jobs:
       - name: Install clap-validator
         working-directory: .
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/clap-validator.zip" \
-            "https://github.com/free-audio/clap-validator/releases/download/${CLAP_VALIDATOR_VERSION}/${CLAP_VALIDATOR_ASSET}"
-          mkdir -p "$RUNNER_TEMP/clap-validator"
-          unzip -q "$RUNNER_TEMP/clap-validator.zip" -d "$RUNNER_TEMP/clap-validator"
-          # The zip wraps a .tar.gz that holds the binary.
-          tar -xzf "$RUNNER_TEMP"/clap-validator/*.tar.gz -C "$RUNNER_TEMP/clap-validator"
-          bin="$(find "$RUNNER_TEMP/clap-validator" -type f -name clap-validator | head -n1)"
-          chmod +x "$bin"
-          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          cargo install --locked --git "$CLAP_VALIDATOR_GIT" --rev "$CLAP_VALIDATOR_REV" \
+            --root "$RUNNER_TEMP/clap-validator" clap-validator
+          echo "$RUNNER_TEMP/clap-validator/bin" >> "$GITHUB_PATH"
 
       - name: clap-validator (headless)
         # Runs with no display, with no test skipped. Any test that ever has
@@ -218,19 +217,19 @@ jobs:
 
       - name: Install clap-validator
         working-directory: .
+        # Built for both architectures and joined into one universal binary,
+        # so the Rosetta step below can run its x86_64 slice.
         run: |
-          curl -fsSL -o "$RUNNER_TEMP/clap-validator.zip" \
-            "https://github.com/free-audio/clap-validator/releases/download/${CLAP_VALIDATOR_VERSION}/${CLAP_VALIDATOR_ASSET_MACOS}"
-          mkdir -p "$RUNNER_TEMP/clap-validator"
-          unzip -q "$RUNNER_TEMP/clap-validator.zip" -d "$RUNNER_TEMP/clap-validator"
-          # The zip may wrap a .tar.gz that holds the binary.
-          for archive in "$RUNNER_TEMP"/clap-validator/*.tar.gz; do
-            [ -e "$archive" ] && tar -xzf "$archive" -C "$RUNNER_TEMP/clap-validator"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo install --locked --git "$CLAP_VALIDATOR_GIT" --rev "$CLAP_VALIDATOR_REV" \
+              --target "$target" --root "$RUNNER_TEMP/clap-validator-$target" clap-validator
           done
-          bin="$(find "$RUNNER_TEMP/clap-validator" -type f -name clap-validator | head -n1)"
-          test -n "$bin"
-          chmod +x "$bin"
-          echo "$(dirname "$bin")" >> "$GITHUB_PATH"
+          mkdir -p "$RUNNER_TEMP/clap-validator/bin"
+          lipo -create \
+            "$RUNNER_TEMP/clap-validator-aarch64-apple-darwin/bin/clap-validator" \
+            "$RUNNER_TEMP/clap-validator-x86_64-apple-darwin/bin/clap-validator" \
+            -output "$RUNNER_TEMP/clap-validator/bin/clap-validator"
+          echo "$RUNNER_TEMP/clap-validator/bin" >> "$GITHUB_PATH"
 
       - name: clap-validator (arm64)
         working-directory: .
