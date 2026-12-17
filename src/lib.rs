@@ -1,12 +1,14 @@
 //! Vocade — a dark, robotic vocoder: a CLAP plugin on AURA.
 //!
-//! Phase 1 is under way. The plugin has its I/O layout (the voice on the
-//! main stereo input, an optional carrier on a stereo sidechain input, a
-//! note input for the built-in carrier, stereo out), its parameter table and
-//! the filter-bank vocoder engine:
+//! The plugin has its I/O layout (the voice on the main stereo input, an
+//! optional carrier on a stereo sidechain input, a note input for the
+//! built-in carrier, stereo out), its parameter table, the filter-bank
+//! vocoder engine and its character section:
 //!
 //! - the voice, summed to mono, runs through an analysis bank of 8 to 32
 //!   bands with an envelope follower on each band (`src/vocoder.rs`);
+//! - Formant moves the band levels up or down the bands, and Freeze holds
+//!   them;
 //! - the carrier runs through a matching bank per channel, each band scaled
 //!   by the voice's level in it;
 //! - the carrier is the stereo sidechain input when Carrier is Sidechain, or
@@ -15,6 +17,9 @@
 //!   pulse and noise with a sub an octave down, plays up to eight notes from
 //!   the note input (Poly, Mono or Legato), and in robot mode holds Robot
 //!   Pitch while no note is held;
+//! - the unvoiced pass-through mixes the voice's own s, t and sh sounds into
+//!   the vocoded signal, then Drive saturates it and Dark Tone and Low
+//!   Emphasis shape it (`src/character.rs`);
 //! - Dry/Wet blends the voice back in, and Output Level is applied last.
 //!
 //! `vision.md` says what is built so far.
@@ -27,6 +32,7 @@
 use aura::prelude::*;
 
 mod carrier;
+mod character;
 pub mod params;
 #[cfg(test)]
 mod test_support;
@@ -35,6 +41,7 @@ mod vocoder;
 pub use params::{BandCount, CarrierSource, SubShape, VocadeParams, VoiceMode};
 
 use carrier::{BuiltInCarrier, NoteInput};
+use character::{Character, CharacterTargets};
 use vocoder::{Vocoder, usable_sample_rate};
 
 // ---------------------------------------------------------------------------
@@ -48,8 +55,9 @@ pub struct Vocade;
 /// parameters are read once per piece.
 const PIECE: usize = 256;
 
-/// How fast Dry/Wet, Output Level and a change of carrier source glide to a
-/// new value, in seconds (a one-pole time constant), so none of them clicks.
+/// How fast Dry/Wet, Output Level, a change of carrier source and the
+/// character controls glide to a new value, in seconds (a one-pole time
+/// constant), so none of them clicks.
 const GLIDE_SECONDS: f64 = 0.01;
 
 /// A glide this close to its target lands on it exactly, so Dry/Wet at 0 and
@@ -60,6 +68,8 @@ const GLIDE_SNAP: f32 = 1e-6;
 pub struct DspState {
     vocoder: Vocoder,
     built_in: BuiltInCarrier,
+    /// The unvoiced pass-through, drive and dark tone.
+    character: Character,
     /// The sidechain's share of the carrier: 1 with Carrier on Sidechain, 0
     /// on Built-in. It only passes between the two on a change of source.
     sidechain: Glide,
@@ -130,6 +140,9 @@ struct Targets {
     attack_ms: f64,
     release_ms: f64,
     sidechain: f32,
+    formant: f32,
+    freeze: bool,
+    character: CharacterTargets,
     mix: f32,
     gain: f32,
 }
@@ -142,6 +155,9 @@ impl Targets {
             attack_ms: params.attack.effective_target(),
             release_ms: params.release.effective_target(),
             sidechain: if params.carrier.value() == CarrierSource::Sidechain { 1.0 } else { 0.0 },
+            formant: params.formant.effective_target() as f32,
+            freeze: params.freeze.value(),
+            character: CharacterTargets::read(params),
             mix: (params.dry_wet.effective_target() / 100.0).clamp(0.0, 1.0) as f32,
             gain: 10f64.powf(params.output_level.effective_target() / 20.0) as f32,
         }
@@ -152,9 +168,13 @@ impl DspState {
     fn new(params: &VocadeParams, sample_rate: f64) -> Self {
         let sample_rate = usable_sample_rate(sample_rate);
         let t = Targets::read(params);
+        let mut vocoder = Vocoder::new(sample_rate, t.bands, t.attack_ms, t.release_ms);
+        vocoder.rest_formant(t.formant);
+        vocoder.set_freeze(t.freeze);
         Self {
-            vocoder: Vocoder::new(sample_rate, t.bands, t.attack_ms, t.release_ms),
+            vocoder,
             built_in: BuiltInCarrier::new(params, sample_rate),
+            character: Character::new(params, sample_rate),
             sidechain: Glide::at(t.sidechain, sample_rate),
             mix: Glide::at(t.mix, sample_rate),
             gain: Glide::at(t.gain, sample_rate),
@@ -168,7 +188,10 @@ impl DspState {
         let sample_rate = usable_sample_rate(sample_rate);
         let t = Targets::read(params);
         self.vocoder.reset(sample_rate, t.bands, t.attack_ms, t.release_ms);
+        self.vocoder.rest_formant(t.formant);
+        self.vocoder.set_freeze(t.freeze);
         self.built_in.reset(params, sample_rate);
+        self.character.reset(params, sample_rate);
         self.sidechain = Glide::at(t.sidechain, sample_rate);
         self.mix = Glide::at(t.mix, sample_rate);
         self.gain = Glide::at(t.gain, sample_rate);
@@ -187,8 +210,12 @@ impl DspState {
     ) {
         let end = start + len;
         let t = Targets::read(params);
+        // Freeze first, so a band-count change in the same piece starts the
+        // new bank from the held levels.
+        self.vocoder.set_freeze(t.freeze);
         self.vocoder.set_bands(t.bands);
         self.vocoder.set_times(t.attack_ms, t.release_ms);
+        self.vocoder.set_formant(t.formant);
         let s = &mut *self.scratch;
 
         // Read everything from the host before writing anything.
@@ -226,6 +253,11 @@ impl DspState {
         let (wet_l, wet_r) = (&mut s.wet_l[..len], &mut s.wet_r[..len]);
         self.vocoder.process(&s.voice[..len], [&*carrier_l, &*carrier_r], [&mut *wet_l, &mut *wet_r]);
         self.vocoder.flush_denormals();
+
+        // The unvoiced pass-through, Drive, then Dark Tone and Low Emphasis,
+        // on the vocoded signal. At rest they leave it exactly as it is.
+        self.character.process(&s.voice[..len], [&mut *wet_l, &mut *wet_r], &t.character);
+        self.character.flush_denormals();
 
         // Dry/Wet, then Output Level. At Dry/Wet 0 and 0 dB this is the dry
         // voice exactly: `dry · 1 + wet · 0`, times 1.
@@ -355,7 +387,7 @@ const fn vocade_layout() -> BusLayout {
 #[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
-    use crate::test_support::{Rig, buzz, count_allocations, largest_step, peak, sine, test_signal};
+    use crate::test_support::{Rig, buzz, count_allocations, largest_step, noise, peak, sine, test_signal};
 
     const SAMPLE_RATES: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
     const BLOCK_SIZES: [usize; 5] = [1, 64, 512, 4096, 10_000];
@@ -369,6 +401,19 @@ mod tests {
     /// A stereo voice: [`test_signal`] on each side.
     fn voice(len: usize) -> [Vec<f32>; 2] {
         [test_signal(len, 0.0), test_signal(len, 1.0)]
+    }
+
+    /// A stereo voice with vowels and consonants: [`test_signal`] on each
+    /// side, with bursts of hiss (noise) in its second and fourth fifths.
+    fn voice_with_hiss(len: usize) -> [Vec<f32>; 2] {
+        let hiss = noise(len, 0.3, 21);
+        voice(len).map(|ch| {
+            ch.iter()
+                .zip(&hiss)
+                .enumerate()
+                .map(|(i, (&v, &h))| if matches!(5 * i / len, 1 | 3) { 0.2 * v + h } else { v })
+                .collect()
+        })
     }
 
     /// A stereo carrier: a band-limited buzz, a little different on each
@@ -554,15 +599,39 @@ mod tests {
         assert_eq!(peak(&out), 0.0);
     }
 
+    /// Every character stage on, hard: Formant at its top, Unvoiced, Drive
+    /// and Dark Tone at full, Low Emphasis at +12 dB.
+    fn every_character_stage_on(p: &VocadeParams) {
+        p.formant.set_value(12.0);
+        p.unvoiced.set_value(100.0);
+        p.drive.set_value(100.0);
+        p.dark_tone.set_value(100.0);
+        p.low_emphasis.set_value(12.0);
+    }
+
+    /// Every character stage on, part way: Formant down, Unvoiced at full,
+    /// a little Drive (where the clean and saturated signals blend), a
+    /// little Dark Tone and some Low Emphasis.
+    fn every_character_stage_part_way(p: &VocadeParams) {
+        p.formant.set_value(-12.0);
+        p.unvoiced.set_value(100.0);
+        p.drive.set_value(10.0);
+        p.dark_tone.set_value(5.0);
+        p.low_emphasis.set_value(6.0);
+    }
+
     /// The output is finite and bounded at every sample rate and block size:
     /// with the sidechain carrier at the defaults and at the most bands with
     /// the fastest envelopes; with the built-in carrier in robot mode at the
-    /// defaults; and with eight notes on the built-in carrier, every level at
-    /// full, the most bands, the fastest envelopes and +12 dB out.
+    /// defaults; with eight notes on the built-in carrier, every level at
+    /// full, the most bands, the fastest envelopes and +12 dB out; and with
+    /// every character stage on, hard and part way, on both carriers. The
+    /// character cases run on a voice of tones and noise, so the unvoiced
+    /// path opens.
     #[test]
     fn output_is_finite_and_bounded_at_every_rate_and_block_size() {
         let chord: Vec<(usize, MidiMessage)> = (0..8).map(|i| (100 * i, MidiMessage::note_on(0, 36 + 7 * i as u8, 100))).collect();
-        let settings: [(&str, fn(&VocadeParams), &[(usize, MidiMessage)]); 4] = [
+        let settings: [(&str, fn(&VocadeParams), &[(usize, MidiMessage)]); 8] = [
             ("sidechain", sidechain_carrier, &[]),
             (
                 "sidechain, harsh",
@@ -591,12 +660,52 @@ mod tests {
                 },
                 chord.as_slice(),
             ),
+            (
+                "sidechain, every character stage on",
+                |p| {
+                    sidechain_carrier(p);
+                    p.bands.set_value(BandCount::ThirtyTwo);
+                    every_character_stage_on(p);
+                },
+                &[],
+            ),
+            (
+                "sidechain, every character stage part way",
+                |p| {
+                    sidechain_carrier(p);
+                    every_character_stage_part_way(p);
+                },
+                &[],
+            ),
+            (
+                "eight notes, every character stage on",
+                |p| {
+                    p.bands.set_value(BandCount::ThirtyTwo);
+                    p.attack.set_value(0.5);
+                    p.release.set_value(5.0);
+                    for level in [&p.saw_level, &p.pulse_level, &p.noise_level, &p.sub_level] {
+                        level.set_value(100.0);
+                    }
+                    every_character_stage_on(p);
+                },
+                chord.as_slice(),
+            ),
+            (
+                "eight notes, every character stage part way",
+                |p| {
+                    p.bands.set_value(BandCount::ThirtyTwo);
+                    every_character_stage_part_way(p);
+                },
+                chord.as_slice(),
+            ),
         ];
         for (name, setup, notes) in settings {
+            let character = name.contains("character");
             for sample_rate in SAMPLE_RATES {
                 for block in BLOCK_SIZES {
                     let mut rig = Rig::new(sample_rate, block, setup);
-                    let out = rig.play(&voice(LEN), &carrier(LEN, sample_rate), block, notes);
+                    let voice = if character { voice_with_hiss(LEN) } else { voice(LEN) };
+                    let out = rig.play(&voice, &carrier(LEN, sample_rate), block, notes);
                     let what = format!("{name}, {sample_rate} Hz, block {block}");
                     assert!(out.iter().flatten().all(|s| s.is_finite()), "non-finite output: {what}");
                     let level = peak(&out);
@@ -729,8 +838,9 @@ mod tests {
     }
 
     /// `process` makes no heap allocation, with the sidechain connected,
-    /// through a band-count change, moves of every parameter it reads, and
-    /// notes on the built-in carrier in every Voice Mode, past eight at once.
+    /// through a band-count change (one of them while frozen), moves of every
+    /// parameter it reads, and notes on the built-in carrier in every Voice
+    /// Mode, past eight at once.
     #[test]
     fn process_does_not_allocate() {
         const LEN: usize = 10_000;
@@ -780,9 +890,21 @@ mod tests {
             statuses[3] = Vocade::process(&mut state, &params, &mut buffer, chord);
             params.voice_mode.set_value(VoiceMode::Legato);
             params.robot_pitch.set_value(60);
+            params.formant.set_value(9.0);
+            params.unvoiced.set_value(100.0);
+            params.drive.set_value(60.0);
+            params.dark_tone.set_value(40.0);
+            params.low_emphasis.set_value(9.0);
             statuses[4] = Vocade::process(&mut state, &params, &mut buffer, chord);
+            params.freeze.set_value(true);
+            params.bands.set_value(BandCount::TwentyFour);
+            params.formant.set_value(-12.0);
+            params.drive.set_value(5.0);
             statuses[5] = Vocade::process(&mut state, &params, &mut buffer, release);
             params.robot_mode.set_value(false);
+            params.freeze.set_value(false);
+            params.dark_tone.set_value(0.0);
+            params.low_emphasis.set_value(0.0);
             statuses[6] = Vocade::process(&mut state, &params, &mut buffer, quiet);
             statuses
         });
@@ -817,6 +939,259 @@ mod tests {
         assert_eq!(a, b, "the restored carrier plays differently");
     }
 
+    /// The character settings come back from a saved state: a fresh
+    /// instance loaded with it sounds exactly as the one that saved it, and
+    /// a saved Freeze comes back on.
+    #[test]
+    fn character_settings_survive_a_state_round_trip() {
+        let setup = |p: &VocadeParams| {
+            p.formant.set_value(-5.0);
+            p.unvoiced.set_value(80.0);
+            p.drive.set_value(35.0);
+            p.dark_tone.set_value(30.0);
+            p.low_emphasis.set_value(4.5);
+        };
+        let saved = VocadeParams::default();
+        setup(&saved);
+        let blob = encode_state(&saved);
+        let mut original = Rig::new(SR, 512, setup);
+        let mut restored = Rig::new(SR, 512, |p| assert!(decode_state(p, &blob), "the saved state did not load"));
+        let notes = [(2_000, MidiMessage::note_on(0, 45, 100))];
+        let a = original.play(&voice_with_hiss(LEN), &carrier(LEN, SR), 512, &notes);
+        let b = restored.play(&voice_with_hiss(LEN), &carrier(LEN, SR), 512, &notes);
+        assert!(peak(&a) > 0.01, "silent");
+        assert_eq!(a, b, "the restored character sounds different");
+
+        saved.freeze.set_value(true);
+        let blob = encode_state(&saved);
+        let frozen = VocadeParams::default();
+        assert!(decode_state(&frozen, &blob), "the saved state did not load");
+        assert!(frozen.freeze.value(), "Freeze did not come back on");
+    }
+
+    // -----------------------------------------------------------------------
+    // The character section at rest is the Phase 1 sound
+    // -----------------------------------------------------------------------
+
+    /// The Phase 1 plugin's processing (as on main before the character
+    /// section), rebuilt from its parts: the built-in carrier or the
+    /// sidechain, the Phase 1 vocoder, then Dry/Wet and Output Level, in
+    /// host blocks of `block` split into pieces of [`PIECE`].
+    #[allow(clippy::cast_possible_truncation)]
+    fn phase1_output(
+        sample_rate: f64,
+        block: usize,
+        setup: fn(&VocadeParams),
+        voice: &[Vec<f32>; 2],
+        carrier: &[Vec<f32>; 2],
+        notes: &[(usize, MidiMessage)],
+    ) -> [Vec<f32>; 2] {
+        let params = VocadeParams::default();
+        setup(&params);
+        let t = Targets::read(&params);
+        let mut vocoder = Vocoder::new(sample_rate, t.bands, t.attack_ms, t.release_ms);
+        let mut built_in = BuiltInCarrier::new(&params, sample_rate);
+        let mut sidechain = Glide::at(t.sidechain, sample_rate);
+        let mut mix = Glide::at(t.mix, sample_rate);
+        let mut gain = Glide::at(t.gain, sample_rate);
+        let len = voice[0].len();
+        let mut out = [vec![0.0f32; len], vec![0.0f32; len]];
+        let mut block_start = 0;
+        while block_start < len {
+            let block_end = (block_start + block).min(len);
+            let mut ctx = ProcessContext::new(sample_rate, block_end - block_start);
+            for &(at, message) in notes.iter().filter(|(at, _)| (block_start..block_end).contains(at)) {
+                ctx.midi.push((at - block_start) as u32, message);
+            }
+            let mut input = NoteInput::new(ctx.midi.as_slice(), ctx.notes.as_slice());
+            let mut start = 0;
+            while block_start + start < block_end {
+                let n = PIECE.min(block_end - block_start - start);
+                let at = block_start + start;
+                let t = Targets::read(&params);
+                vocoder.set_bands(t.bands);
+                vocoder.set_times(t.attack_ms, t.release_ms);
+                let (dl, dr) = (&voice[0][at..at + n], &voice[1][at..at + n]);
+                let mut cl = carrier[0][at..at + n].to_vec();
+                let mut cr = carrier[1][at..at + n].to_vec();
+                let v: Vec<f32> = dl.iter().zip(dr).map(|(&l, &r)| 0.5 * (l + r)).collect();
+                let (mut bl, mut br) = (vec![0.0f32; n], vec![0.0f32; n]);
+                if t.sidechain >= 1.0 && sidechain.value >= 1.0 {
+                    built_in.skip(&params, &mut input, start, n);
+                } else {
+                    built_in.render(&params, &mut input, start, &mut bl, &mut br);
+                }
+                for ((cl, cr), (&bl, &br)) in cl.iter_mut().zip(cr.iter_mut()).zip(bl.iter().zip(&br)) {
+                    let w = sidechain.next(t.sidechain);
+                    *cl = (1.0 - w) * bl + w * *cl;
+                    *cr = (1.0 - w) * br + w * *cr;
+                }
+                let (mut wl, mut wr) = (vec![0.0f32; n], vec![0.0f32; n]);
+                crate::vocoder::phase1::process(&mut vocoder, &v, [&cl, &cr], [&mut wl, &mut wr]);
+                vocoder.flush_denormals();
+                let [ol, or] = &mut out;
+                for i in 0..n {
+                    let m = mix.next(t.mix);
+                    let g = gain.next(t.gain);
+                    ol[at + i] = (dl[i] * (1.0 - m) + wl[i] * m) * g;
+                    or[at + i] = (dr[i] * (1.0 - m) + wr[i] * m) * g;
+                }
+                start += n;
+            }
+            built_in.finish(&params, &mut input);
+            block_start = block_end;
+        }
+        out
+    }
+
+    /// With every character parameter at its default, the plugin gives the
+    /// same samples as the Phase 1 plugin, bit for bit: at every sample
+    /// rate and block size, on the built-in carrier (robot mode and a
+    /// chord) and on the sidechain, with other settings moved too.
+    #[test]
+    fn at_rest_the_character_section_leaves_the_phase_1_sound() {
+        let chord: Vec<(usize, MidiMessage)> =
+            [(3_000, 48), (3_100, 55), (3_200, 63)].iter().map(|&(at, key)| (at, MidiMessage::note_on(0, key, 100))).collect();
+        let setups: [(&str, fn(&VocadeParams), &[(usize, MidiMessage)]); 3] = [
+            ("the default patch", |_| {}, chord.as_slice()),
+            (
+                "the sidechain at 32 bands",
+                |p| {
+                    sidechain_carrier(p);
+                    p.bands.set_value(BandCount::ThirtyTwo);
+                    p.dry_wet.set_value(70.0);
+                    p.output_level.set_value(-4.0);
+                },
+                &[],
+            ),
+            (
+                "a blend at 8 bands, mono",
+                |p| {
+                    p.bands.set_value(BandCount::Eight);
+                    p.pulse_level.set_value(60.0);
+                    p.sub_shape.set_value(SubShape::Square);
+                    p.voice_mode.set_value(VoiceMode::Mono);
+                    p.attack.set_value(1.0);
+                },
+                chord.as_slice(),
+            ),
+        ];
+        for (name, setup, notes) in setups {
+            for sample_rate in [44_100.0, 48_000.0, 96_000.0] {
+                for block in [1, 64, 512, 4096] {
+                    let input = voice_with_hiss(LEN);
+                    let side = carrier(LEN, sample_rate);
+                    let mut rig = Rig::new(sample_rate, block, setup);
+                    let now = rig.play(&input, &side, block, notes);
+                    let then = phase1_output(sample_rate, block, setup, &input, &side, notes);
+                    assert!(peak(&now) > 0.001, "{name}: silent");
+                    for ch in 0..2 {
+                        let same = now[ch].iter().zip(&then[ch]).all(|(a, b)| a.to_bits() == b.to_bits());
+                        assert!(same, "{name}, {sample_rate} Hz, block {block}: channel {ch} differs from Phase 1");
+                    }
+                }
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // The character controls move without clicks
+    // -----------------------------------------------------------------------
+
+    /// Runs `voice` on the sidechain carrier with `from`'s settings, then,
+    /// half way, with `to`'s, and checks that the largest step between
+    /// neighbouring samples around the move stays within that of a steady
+    /// run with either: a click is a step past both. `from` and `to` set
+    /// every parameter they care about.
+    fn assert_move_does_not_click(what: &str, voice: &[Vec<f32>; 2], from: fn(&VocadeParams), to: fn(&VocadeParams)) {
+        const HALF: usize = 24_000;
+        assert_eq!(voice[0].len(), 2 * HALF);
+        let carrier = carrier(2 * HALF, SR);
+        let steady = |settings: fn(&VocadeParams)| {
+            let mut rig = Rig::new(SR, 512, |p| {
+                sidechain_carrier(p);
+                settings(p);
+            });
+            let out = rig.run(voice, &carrier, 512);
+            out.map(|ch| largest_step(&ch[HALF / 2..]))
+        };
+        let (before, after) = (steady(from), steady(to));
+        let mut rig = Rig::new(SR, 512, |p| {
+            sidechain_carrier(p);
+            from(p);
+        });
+        let head = |ch: &Vec<f32>| ch[..HALF].to_vec();
+        let tail = |ch: &Vec<f32>| ch[HALF..].to_vec();
+        let first = rig.run(&[head(&voice[0]), head(&voice[1])], &[head(&carrier[0]), head(&carrier[1])], 512);
+        to(&rig.params);
+        let second = rig.run(&[tail(&voice[0]), tail(&voice[1])], &[tail(&carrier[0]), tail(&carrier[1])], 512);
+        for ch in 0..2 {
+            let around: Vec<f32> = first[ch][HALF / 2..].iter().chain(&second[ch][..HALF / 2]).copied().collect();
+            let limit = before[ch].max(after[ch]) * 1.5;
+            let step = largest_step(&around);
+            assert!(step <= limit, "{what}, channel {ch}: a step of {step}, past {limit}");
+            assert!(peak(&[around]) > 1e-3, "{what}, channel {ch}: silent");
+        }
+    }
+
+    /// A voice of three steady tones, the same on both sides.
+    fn three_tones(len: usize) -> [Vec<f32>; 2] {
+        let tone = |f, a| sine(len, f, SR, a);
+        let (a, b, c) = (tone(220.0, 0.25), tone(660.0, 0.2), tone(1_500.0, 0.15));
+        let mono: Vec<f32> = a.iter().zip(&b).zip(&c).map(|((a, b), c)| a + b + c).collect();
+        [mono.clone(), mono]
+    }
+
+    /// Moving any character control, all the way, does not click.
+    #[test]
+    fn character_moves_do_not_click() {
+        let tones = three_tones(48_000);
+        let hiss = {
+            let h = noise(48_000, 0.3, 5);
+            [h.clone(), h]
+        };
+        let moves: [(&str, &[Vec<f32>; 2], fn(&VocadeParams), fn(&VocadeParams)); 8] = [
+            ("Formant 0 to +12 st", &tones, |p| p.formant.set_value(0.0), |p| p.formant.set_value(12.0)),
+            ("Formant +12 to -12 st", &tones, |p| p.formant.set_value(12.0), |p| p.formant.set_value(-12.0)),
+            ("Unvoiced 0 to 100 % on hiss", &hiss, |p| p.unvoiced.set_value(0.0), |p| p.unvoiced.set_value(100.0)),
+            ("Drive 0 to 100 %", &tones, |p| p.drive.set_value(0.0), |p| p.drive.set_value(100.0)),
+            ("Drive 100 to 0 %", &tones, |p| p.drive.set_value(100.0), |p| p.drive.set_value(0.0)),
+            ("Dark Tone 0 to 100 %", &tones, |p| p.dark_tone.set_value(0.0), |p| p.dark_tone.set_value(100.0)),
+            ("Dark Tone 100 to 0 %", &tones, |p| p.dark_tone.set_value(100.0), |p| p.dark_tone.set_value(0.0)),
+            ("Low Emphasis 0 to +12 dB", &tones, |p| p.low_emphasis.set_value(0.0), |p| p.low_emphasis.set_value(12.0)),
+        ];
+        for (what, voice, from, to) in moves {
+            assert_move_does_not_click(what, voice, from, to);
+        }
+    }
+
+    /// Freeze on, then off again, does not click: around each, the largest
+    /// step between neighbouring samples stays within that of a steady run
+    /// that is never frozen.
+    #[test]
+    fn freeze_on_and_off_does_not_click() {
+        const THIRD: usize = 16_000;
+        let tones = three_tones(3 * THIRD);
+        let carrier = carrier(3 * THIRD, SR);
+        let part = |signal: &[Vec<f32>; 2], i: usize| signal.clone().map(|ch| ch[i * THIRD..(i + 1) * THIRD].to_vec());
+        let mut steady = Rig::new(SR, 512, sidechain_carrier);
+        let steady = steady.run(&tones, &carrier, 512);
+
+        let mut rig = Rig::new(SR, 512, sidechain_carrier);
+        let first = rig.run(&part(&tones, 0), &part(&carrier, 0), 512);
+        rig.params.freeze.set_value(true);
+        let held = rig.run(&part(&tones, 1), &part(&carrier, 1), 512);
+        rig.params.freeze.set_value(false);
+        let last = rig.run(&part(&tones, 2), &part(&carrier, 2), 512);
+        assert!(peak(&[held[0][THIRD / 2..].to_vec()]) > 1e-3, "the frozen sound is silent");
+        for ch in 0..2 {
+            let joined: Vec<f32> = first[ch].iter().chain(&held[ch]).chain(&last[ch]).copied().collect();
+            let limit = largest_step(&steady[ch][THIRD / 2..]) * 1.5;
+            let step = largest_step(&joined[THIRD / 2..]);
+            assert!(step <= limit, "channel {ch}: a step of {step}, past {limit}");
+        }
+    }
+
     // -----------------------------------------------------------------------
     // CPU budget
     // -----------------------------------------------------------------------
@@ -836,6 +1211,10 @@ mod tests {
     /// vision.md, "Sidechain carrier at the most bands, every stage on".
     const SIDECHAIN_CPU_BUDGET: CpuBudget = CpuBudget { budget: 10.0, fails_past: 25.0 };
 
+    /// vision.md, "Heaviest built-in patch: the most bands, eight carrier
+    /// notes at full unison, every stage on".
+    const HEAVIEST_CPU_BUDGET: CpuBudget = CpuBudget { budget: 25.0, fails_past: 50.0 };
+
     const SR: f64 = 48_000.0;
     const CPU_BLOCK: usize = 512;
     /// About 2 s at 48 kHz.
@@ -843,11 +1222,12 @@ mod tests {
 
     /// Times `process`, with the parameters `setup` sets and the notes
     /// `keys` held from the first sample, on a stereo voice and a stereo
-    /// sidechain carrier at [`SR`] for [`CPU_BLOCKS`] blocks: the share of
-    /// one core it takes, in percent, from the fastest of a few runs, as the
-    /// others lost time to something else.
+    /// sidechain carrier at [`SR`] for [`CPU_BLOCKS`] blocks, with `halfway`
+    /// setting more parameters half way through: the share of one core it
+    /// takes, in percent, from the fastest of a few runs, as the others lost
+    /// time to something else.
     #[allow(clippy::cast_precision_loss)]
-    fn cpu_percent(setup: impl FnOnce(&VocadeParams), keys: &[u8]) -> f64 {
+    fn cpu_percent(setup: impl Fn(&VocadeParams), halfway: impl Fn(&VocadeParams), keys: &[u8]) -> f64 {
         use std::time::Instant;
 
         let params = VocadeParams::default();
@@ -866,12 +1246,16 @@ mod tests {
         let mut fastest = f64::INFINITY;
         let runs = if cfg!(debug_assertions) { 1 } else { 5 };
         for _ in 0..runs {
+            setup(&params);
             Vocade::reset(&mut state, &params, &config);
             for &key in keys {
                 ctx.midi.push(0, MidiMessage::note_on(0, key, 100));
             }
             let start = Instant::now();
-            for _ in 0..CPU_BLOCKS {
+            for block in 0..CPU_BLOCKS {
+                if block == CPU_BLOCKS / 2 {
+                    halfway(&params);
+                }
                 let _ = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
                 ctx.clear_events();
             }
@@ -905,35 +1289,83 @@ mod tests {
         }
     }
 
-    /// Times the sidechain carrier at the most bands with every stage that
-    /// exists so far on (the analysis bank, the envelope followers, the
-    /// synthesis banks, the carrier select, Dry/Wet off its ends and Output
-    /// Level off 0 dB), and prints the share of one core it takes to CI's
-    /// log. `cargo test` builds without optimisation, so there it only
-    /// reports; CI runs it again in a release build, where it fails past
-    /// [`SIDECHAIN_CPU_BUDGET`]'s limit.
+    /// Every stage after the carrier on, for the CPU cases: Formant off 0,
+    /// Unvoiced, Drive, Dark Tone and Low Emphasis all in, Dry/Wet off its
+    /// ends and Output Level off 0 dB. Freeze is off; [`freeze`] puts it on
+    /// half way through.
+    fn every_stage_on(p: &VocadeParams) {
+        p.bands.set_value(BandCount::ThirtyTwo);
+        p.formant.set_value(5.0);
+        p.unvoiced.set_value(100.0);
+        p.freeze.set_value(false);
+        p.drive.set_value(50.0);
+        p.dark_tone.set_value(40.0);
+        p.low_emphasis.set_value(6.0);
+        p.dry_wet.set_value(80.0);
+        p.output_level.set_value(-3.0);
+    }
+
+    fn freeze(p: &VocadeParams) {
+        p.freeze.set_value(true);
+    }
+
+    /// Times the sidechain carrier at the most bands with every stage on
+    /// (the analysis bank, the envelope followers, Formant, the synthesis
+    /// banks, the carrier select, the unvoiced pass-through, Drive, Dark
+    /// Tone, Low Emphasis, Dry/Wet off its ends and Output Level off 0 dB,
+    /// with Freeze on for the second half), and prints the share of one core
+    /// it takes to CI's log. `cargo test` builds without optimisation, so
+    /// there it only reports; CI runs it again in a release build, where it
+    /// fails past [`SIDECHAIN_CPU_BUDGET`]'s limit.
     #[test]
     fn sidechain_carrier_fits_the_cpu_budget() {
         let percent = cpu_percent(
             |p| {
                 sidechain_carrier(p);
-                p.bands.set_value(BandCount::ThirtyTwo);
-                p.dry_wet.set_value(80.0);
-                p.output_level.set_value(-3.0);
+                every_stage_on(p);
             },
+            freeze,
             &[],
         );
         report_cpu("sidechain carrier at 32 bands, every stage on", percent, &SIDECHAIN_CPU_BUDGET);
     }
 
+    /// Times the heaviest built-in patch there is so far: the most bands,
+    /// eight held notes with every oscillator of the blend sounding (a
+    /// square sub), and every stage on, as in the sidechain case. Unison
+    /// comes with the next part of Phase 2, so each note is one voice (unison
+    /// 1) for now. Prints the share of one core it takes to CI's log; only
+    /// the release build in CI fails, past [`HEAVIEST_CPU_BUDGET`]'s limit.
+    #[test]
+    fn heaviest_built_in_patch_fits_the_cpu_budget() {
+        let percent = cpu_percent(
+            |p| {
+                every_stage_on(p);
+                for level in [&p.saw_level, &p.pulse_level, &p.noise_level, &p.sub_level] {
+                    level.set_value(100.0);
+                }
+                p.pulse_width.set_value(30.0);
+                p.sub_shape.set_value(SubShape::Square);
+            },
+            freeze,
+            &[36, 43, 48, 55, 60, 64, 67, 72],
+        );
+        report_cpu(
+            "heaviest built-in patch, 32 bands, eight notes (unison 1 until unison lands), every stage on",
+            percent,
+            &HEAVIEST_CPU_BUDGET,
+        );
+    }
+
     /// Times the default patch (16 bands, the built-in carrier with its
-    /// default blend of saw, noise and sine sub) playing one held note, C3,
-    /// and prints the share of one core it takes to CI's log. Unison comes
-    /// in Phase 2. As with the sidechain case, only the release build in CI
-    /// fails, past [`DEFAULT_PATCH_CPU_BUDGET`]'s limit.
+    /// default blend of saw, noise and sine sub, every character stage at
+    /// rest) playing one held note, C3, and prints the share of one core it
+    /// takes to CI's log. Unison comes later in Phase 2. As with the
+    /// sidechain case, only the release build in CI fails, past
+    /// [`DEFAULT_PATCH_CPU_BUDGET`]'s limit.
     #[test]
     fn default_patch_fits_the_cpu_budget() {
-        let percent = cpu_percent(|_| {}, &[48]);
+        let percent = cpu_percent(|_| {}, |_| {}, &[48]);
         report_cpu("default patch, 16 bands, built-in carrier playing one note", percent, &DEFAULT_PATCH_CPU_BUDGET);
     }
 }

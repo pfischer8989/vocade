@@ -1,19 +1,22 @@
-//! Vocade's host parameters: the Phase 1 table.
+//! Vocade's host parameters: the Phase 1 table Paul approved, and the
+//! Phase 2 character section (formant shift, unvoiced pass-through, freeze,
+//! drive and dark tone).
 //!
 //! The IDs, names, ranges, defaults, units and the order of every choice
 //! list are a contract with saved projects and automation (vision.md,
 //! "Saved projects keep working"). The contract test at the bottom of this
 //! file pins each of them; change one only with Paul's yes, and never reuse
-//! a retired ID.
+//! a retired ID. Every character parameter's default leaves the sound as it
+//! was before the character section.
 //!
 //! IDs are grouped in blocks of 100 so each section has room to grow:
 //!
-//! | Block   | Section                                  |
-//! |---------|------------------------------------------|
-//! | 100–199 | Vocoder                                  |
-//! | 200–299 | Carrier                                  |
-//! | 300–399 | Character (reserved for Phase 2, empty)  |
-//! | 900–999 | Output                                   |
+//! | Block   | Section   |
+//! |---------|-----------|
+//! | 100–199 | Vocoder   |
+//! | 200–299 | Carrier   |
+//! | 300–399 | Character |
+//! | 900–999 | Output    |
 
 use aura::prelude::*;
 
@@ -149,6 +152,37 @@ pub struct VocadeParams {
     #[param(id = 209, name = "Voice Mode", group = "Carrier", default = 0)]
     pub voice_mode: EnumParam<VoiceMode>,
 
+    // --- Character (300–399) -------------------------------------------------
+    /// Formant shift, in semitones: moves the voice's band levels up the
+    /// carrier's bands (a smaller throat) or down them (a larger one). 0
+    /// leaves every band where it is.
+    #[param(id = 300, name = "Formant", group = "Character", range = "linear(-12, 12)", default = 0.0, unit = "st")]
+    pub formant: FloatParam,
+
+    /// The level of the unvoiced pass-through: the voice's own s, t and sh
+    /// sounds, high-passed and let through while the voice is noisy, mixed
+    /// into the vocoded signal. 0 % is off.
+    #[param(id = 301, name = "Unvoiced", group = "Character", range = "linear(0, 100)", default = 0.0, unit = "%")]
+    pub unvoiced: FloatParam,
+
+    /// Holds the band levels where they are, turning a moment of speech
+    /// into a sustained machine vowel.
+    #[param(id = 302, name = "Freeze", group = "Character", default = false)]
+    pub freeze: BoolParam,
+
+    /// Saturation of the vocoded signal, from warm to broken. 0 % is off.
+    #[param(id = 303, name = "Drive", group = "Character", range = "linear(0, 100)", default = 0.0, unit = "%")]
+    pub drive: FloatParam,
+
+    /// A low-pass that takes the fizz off the top, darker as it goes up.
+    /// 0 % is off.
+    #[param(id = 304, name = "Dark Tone", group = "Character", range = "linear(0, 100)", default = 0.0, unit = "%")]
+    pub dark_tone: FloatParam,
+
+    /// A low shelf that lifts the lows, in decibels. 0 dB is off.
+    #[param(id = 305, name = "Low Emphasis", group = "Character", range = "linear(0, 12)", default = 0.0, unit = "dB")]
+    pub low_emphasis: FloatParam,
+
     // --- Output (900–999) ----------------------------------------------------
     /// The blend of the dry voice and the vocoder: at 0 % the voice passes
     /// through unchanged.
@@ -255,8 +289,9 @@ mod tests {
         kind: ParamValueKind,
     }
 
-    /// The Phase 1 parameter table, in declaration order. This is the
-    /// saved-project contract: a change here needs Paul's yes.
+    /// The parameter table, in declaration order: the Phase 1 table and the
+    /// Phase 2 character section. This is the saved-project contract: a
+    /// change here needs Paul's yes.
     fn pinned_table() -> Vec<Pinned> {
         use aura::prelude::{ParamUnit as U, ParamValueKind as K};
         let row = |id, name, group, range, default, unit, kind| Pinned { id, name, group, range, default, unit, kind };
@@ -274,6 +309,12 @@ mod tests {
             row(207, "Robot Mode", "Carrier", Range::Toggle, 1.0, U::None, K::Bool),
             row(208, "Robot Pitch", "Carrier", Range::Discrete(24, 72), 36.0, U::None, K::Int),
             row(209, "Voice Mode", "Carrier", Range::Choice(&["Poly", "Mono", "Legato"]), 0.0, U::None, K::Enum),
+            row(300, "Formant", "Character", Range::Linear(-12.0, 12.0), 0.0, U::Semitones, K::Float),
+            row(301, "Unvoiced", "Character", Range::Linear(0.0, 100.0), 0.0, U::Percent, K::Float),
+            row(302, "Freeze", "Character", Range::Toggle, 0.0, U::None, K::Bool),
+            row(303, "Drive", "Character", Range::Linear(0.0, 100.0), 0.0, U::Percent, K::Float),
+            row(304, "Dark Tone", "Character", Range::Linear(0.0, 100.0), 0.0, U::Percent, K::Float),
+            row(305, "Low Emphasis", "Character", Range::Linear(0.0, 12.0), 0.0, U::Db, K::Float),
             row(900, "Dry/Wet", "Output", Range::Linear(0.0, 100.0), 100.0, U::Percent, K::Float),
             row(901, "Output Level", "Output", Range::Linear(-24.0, 12.0), 0.0, U::Db, K::Float),
         ]
@@ -333,7 +374,7 @@ mod tests {
     }
 
     /// No two parameters share an ID, and each ID sits in its section's
-    /// block. The character block (300–399) stays empty until Phase 2.
+    /// block.
     #[test]
     fn ids_are_unique_and_in_their_blocks() {
         let infos = VocadeParams::default().param_infos();
@@ -345,12 +386,12 @@ mod tests {
             let block = match info.group {
                 "Vocoder" => 100..200,
                 "Carrier" => 200..300,
+                "Character" => 300..400,
                 "Output" => 900..1000,
                 other => panic!("parameter {} is in an unknown group {other:?}", info.id),
             };
             assert!(block.contains(&info.id), "parameter {} ({}) is outside its block", info.id, info.name);
         }
-        assert!(!infos.iter().any(|i| (300..400).contains(&i.id)), "the character block is for Phase 2");
     }
 
     /// The typed defaults match the table: what the engine will read.
@@ -366,6 +407,12 @@ mod tests {
         assert_eq!(p.robot_pitch.value(), 36);
         assert_eq!(note_name(p.robot_pitch.value_f64()), "C2");
         assert_eq!(p.voice_mode.value(), VoiceMode::Poly);
+        assert_eq!(p.formant.raw_target(), 0.0);
+        assert_eq!(p.unvoiced.raw_target(), 0.0);
+        assert!(!p.freeze.value());
+        assert_eq!(p.drive.raw_target(), 0.0);
+        assert_eq!(p.dark_tone.raw_target(), 0.0);
+        assert_eq!(p.low_emphasis.raw_target(), 0.0);
         assert_eq!(p.dry_wet.raw_target(), 100.0);
         assert_eq!(p.output_level.raw_target(), 0.0);
     }
@@ -450,6 +497,47 @@ mod tests {
             let restored = dst.get_plain(id).expect("parameter exists");
             assert!((restored - value).abs() < 1e-9, "parameter {id}: saved {value}, loaded {restored}");
             assert!((src.get_plain(id).expect("parameter exists") - value).abs() < 1e-9, "parameter {id} did not take {value}");
+        }
+    }
+
+    /// A project saved before the character section (its state holds only
+    /// the Phase 1 parameters) loads with every Phase 1 value it saved and
+    /// every character parameter at its default, which leaves the sound as
+    /// it was.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_phase_1_project_loads_with_the_character_section_at_rest() {
+        let saved: [(u32, f64); 15] = [
+            (100, 4.0),
+            (101, 12.0),
+            (102, 250.0),
+            (200, 1.0),
+            (201, 40.0),
+            (202, 70.0),
+            (203, 30.0),
+            (204, 0.0),
+            (205, 60.0),
+            (206, 1.0),
+            (207, 0.0),
+            (208, 41.0),
+            (209, 2.0),
+            (900, 80.0),
+            (901, -6.0),
+        ];
+        // AURA's plain state layout: a count, then each ID with its value.
+        let mut blob = u32::try_from(saved.len()).expect("a small count").to_le_bytes().to_vec();
+        for (id, value) in saved {
+            blob.extend_from_slice(&id.to_le_bytes());
+            blob.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        let fresh = VocadeParams::default();
+        assert!(decode_state(&fresh, &blob), "the Phase 1 state did not load");
+        for (id, value) in saved {
+            let loaded = fresh.get_plain(id).expect("parameter exists");
+            assert!((loaded - value).abs() < 1e-9, "parameter {id}: saved {value}, loaded {loaded}");
+        }
+        for info in fresh.param_infos().iter().filter(|i| (300..400).contains(&i.id)) {
+            assert_eq!(fresh.get_plain(info.id), Some(info.default_plain), "{} is not at its default", info.name);
         }
     }
 }

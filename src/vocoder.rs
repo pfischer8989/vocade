@@ -15,12 +15,23 @@
 //!   at the Attack and Release times.
 //! - Changing the band count crossfades from the old bank to a new one, so
 //!   it never clicks.
+//! - Formant shift moves the voice's band levels up or down the carrier's
+//!   bands before they scale it: each carrier band takes the voice's level
+//!   from the place on the log scale the shift points to, between two bands
+//!   by straight-line interpolation. It is a remapping of levels, so it adds
+//!   no latency, and it glides so it never clicks.
+//! - Freeze holds every band's level where it is: the envelope followers
+//!   stop following until it is let go, then carry on from the held levels
+//!   at the Attack and Release times. A band-count change while frozen
+//!   starts the new bank from the held levels.
 //!
 //! Coefficients are worked out when the bank is configured and when the
 //! Attack or Release time moves, never per sample, and nothing here
 //! allocates.
 
 use std::f64::consts::PI;
+
+use crate::Glide;
 
 /// The most bands any choice asks for.
 pub(crate) const MAX_BANDS: usize = 32;
@@ -52,6 +63,10 @@ const BAND_FADE_SECONDS: f64 = 0.05;
 /// slow on many CPUs. About −300 dB.
 const FLUSH_BELOW: f32 = 1e-15;
 
+/// The farthest the formant shift goes either way, in semitones: the
+/// Formant parameter's range.
+const MAX_FORMANT_SEMITONES: f32 = 12.0;
+
 /// The sample rate assumed when a host gives one that is not a positive,
 /// finite number.
 const FALLBACK_SAMPLE_RATE: f64 = 48_000.0;
@@ -68,6 +83,28 @@ pub(crate) fn usable_sample_rate(sample_rate: f64) -> f64 {
 pub(crate) fn band_centre_hz(band: usize, bands: usize) -> f64 {
     let span = HIGH_EDGE_HZ / LOW_EDGE_HZ;
     LOW_EDGE_HZ * span.powf((band as f64 + 0.5) / bands as f64)
+}
+
+/// How many semitones the bank spans, from its lowest edge to its highest:
+/// 12 · log2(12 000 / 80), about 86.8.
+fn bank_span_semitones() -> f64 {
+    12.0 * (HIGH_EDGE_HZ / LOW_EDGE_HZ).log2()
+}
+
+/// The level at position `pos` of the first `bands` levels of `levels`,
+/// counted in bands from the first band's centre: straight-line
+/// interpolation between the two bands either side, and silence past either
+/// end of the bank.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+fn level_between(levels: &[f32; MAX_BANDS], bands: usize, pos: f32) -> f32 {
+    let whole = pos.floor();
+    let t = pos - whole;
+    // `pos` stays within a few bands of the bank, so this is exact.
+    let i = whole as i64;
+    let at = |i: i64| usize::try_from(i).ok().filter(|&i| i < bands.min(MAX_BANDS)).map_or(0.0, |i| levels[i]);
+    let (below, above) = (at(i), at(i + 1));
+    below + t * (above - below)
 }
 
 /// The one-pole coefficient that moves a follower about 63 % of the way to
@@ -180,6 +217,8 @@ struct Bank {
     /// each narrower and pass less, so this keeps the loudness about the
     /// same as the band count changes.
     level: f32,
+    /// How many of this bank's bands one semitone of formant shift moves.
+    bands_per_semitone: f32,
 }
 
 impl Bank {
@@ -191,6 +230,7 @@ impl Bank {
             synthesis: [[Section::ZERO; 2]; 2],
             envelope: [0.0; MAX_BANDS],
             level: 0.0,
+            bands_per_semitone: 0.0,
         }
     }
 
@@ -202,25 +242,60 @@ impl Bank {
         self.bands = bands;
         self.coeffs = Coeffs::new(bands, sample_rate);
         self.level = (bands as f64 / REFERENCE_BANDS).sqrt() as f32;
+        self.bands_per_semitone = (bands as f64 / bank_span_semitones()) as f32;
+    }
+
+    /// The levels the synthesis bank applies with a formant shift of
+    /// `semitones`: each band takes the voice's level from `semitones` lower
+    /// on the log scale, so a shift up moves the voice's energy up the
+    /// carrier's bands.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap, clippy::cast_sign_loss)]
+    fn shifted_levels(&self, semitones: f32) -> [f32; MAX_BANDS] {
+        let bands = self.bands.min(MAX_BANDS);
+        // Band `b` reads position `b − shift`: whole bands `offset` away,
+        // plus `t` of the way on to the next. The same for every band.
+        let from = -semitones * self.bands_per_semitone;
+        let whole = from.floor();
+        let t = from - whole;
+        // The shift is at most a few bands (12 semitones at 32 bands is
+        // under 5), so this is exact.
+        let offset = whole as isize;
+        let at = |i: isize| if i >= 0 && (i as usize) < bands { self.envelope[i as usize] } else { 0.0 };
+        let mut levels = [0.0; MAX_BANDS];
+        for (b, level) in levels.iter_mut().enumerate().take(bands) {
+            let i = b as isize + offset;
+            let (below, above) = (at(i), at(i + 1));
+            *level = below + t * (above - below);
+        }
+        levels
     }
 
     /// Runs one sample: the mono `voice` and the stereo `carrier` in, the
     /// stereo vocoded signal out. `attack` and `release` are the envelope
-    /// followers' one-pole coefficients.
+    /// followers' one-pole coefficients. While `freeze` is set the envelopes
+    /// hold their levels. `formant` is the formant shift in semitones; at
+    /// exactly 0 the envelopes scale their own bands.
     #[inline]
     #[allow(clippy::needless_range_loop)]
-    fn tick(&mut self, voice: f32, carrier: [f32; 2], attack: f32, release: f32) -> [f32; 2] {
+    fn tick(&mut self, voice: f32, carrier: [f32; 2], attack: f32, release: f32, freeze: bool, formant: f32) -> [f32; 2] {
         let bands = self.bands.min(MAX_BANDS);
 
+        // The analysis bank runs even while frozen, so it is up to date the
+        // moment freeze is let go.
         let mut x = [voice; MAX_BANDS];
         self.analysis[0].tick(&self.coeffs, &mut x, bands);
         self.analysis[1].tick(&self.coeffs, &mut x, bands);
-        for b in 0..bands {
-            let level = x[b].abs();
-            let env = self.envelope[b];
-            let coef = if level > env { attack } else { release };
-            self.envelope[b] = env + coef * (level - env);
+        if !freeze {
+            for b in 0..bands {
+                let level = x[b].abs();
+                let env = self.envelope[b];
+                let coef = if level > env { attack } else { release };
+                self.envelope[b] = env + coef * (level - env);
+            }
         }
+        #[allow(clippy::float_cmp)]
+        let levels = if formant == 0.0 { self.envelope } else { self.shifted_levels(formant) };
 
         let mut out = [0.0; 2];
         for (ch, slot) in out.iter_mut().enumerate() {
@@ -230,7 +305,7 @@ impl Bank {
             second.tick(&self.coeffs, &mut y, bands);
             let mut sum = 0.0;
             for b in 0..bands {
-                sum += y[b] * self.envelope[b];
+                sum += y[b] * levels[b];
             }
             *slot = sum * self.level;
         }
@@ -264,6 +339,11 @@ pub(crate) struct Vocoder {
     release_ms: f64,
     attack: f32,
     release: f32,
+    /// The formant shift, in semitones, gliding to [`Self::formant_target`].
+    formant: Glide,
+    formant_target: f32,
+    /// True while freeze holds the band levels.
+    freeze: bool,
 }
 
 impl Vocoder {
@@ -280,13 +360,17 @@ impl Vocoder {
             release_ms,
             attack: 1.0,
             release: 1.0,
+            formant: Glide::at(0.0, FALLBACK_SAMPLE_RATE),
+            formant_target: 0.0,
+            freeze: false,
         };
         vocoder.reset(sample_rate, bands, attack_ms, release_ms);
         vocoder
     }
 
-    /// Back to silence at `sample_rate`, with `bands` bands and no crossfade
-    /// running.
+    /// Back to silence at `sample_rate`, with `bands` bands, no crossfade
+    /// running and the formant shift resting where it was asked to be.
+    /// Freeze stays as it was set; with silent envelopes it holds silence.
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn reset(&mut self, sample_rate: f64, bands: usize, attack_ms: f64, release_ms: f64) {
         self.sample_rate = usable_sample_rate(sample_rate);
@@ -298,6 +382,30 @@ impl Vocoder {
         self.attack_ms = f64::NAN;
         self.release_ms = f64::NAN;
         self.set_times(attack_ms, release_ms);
+        self.formant = Glide::at(self.formant_target, self.sample_rate);
+    }
+
+    /// Sets the formant shift, in semitones (−12 to 12): it glides there
+    /// from where it is, so it never clicks.
+    pub(crate) fn set_formant(&mut self, semitones: f32) {
+        self.formant_target = if semitones.is_finite() {
+            semitones.clamp(-MAX_FORMANT_SEMITONES, MAX_FORMANT_SEMITONES)
+        } else {
+            0.0
+        };
+    }
+
+    /// Puts the formant shift at `semitones` at once, with no glide: for a
+    /// reset.
+    pub(crate) fn rest_formant(&mut self, semitones: f32) {
+        self.set_formant(semitones);
+        self.formant = Glide::at(self.formant_target, self.sample_rate);
+    }
+
+    /// Holds the band levels while `on`, and lets them follow the voice
+    /// again when not.
+    pub(crate) fn set_freeze(&mut self, on: bool) {
+        self.freeze = on;
     }
 
     /// Moves to `bands` bands. The change crossfades from the old bank to a
@@ -310,7 +418,25 @@ impl Vocoder {
         }
         self.live = 1 - self.live;
         self.banks[self.live].start(bands, self.sample_rate);
+        if self.freeze {
+            self.carry_held_levels();
+        }
         self.fade = 0.0;
+    }
+
+    /// Starts the live bank from the old bank's held levels, each band from
+    /// the same place on the log scale, so freeze holds the same sound
+    /// across a band-count change.
+    #[allow(clippy::cast_precision_loss)]
+    fn carry_held_levels(&mut self) {
+        let old = self.banks[1 - self.live];
+        let new = &mut self.banks[self.live];
+        let scale = old.bands as f32 / new.bands as f32;
+        let last = old.bands.saturating_sub(1) as f32;
+        for b in 0..new.bands.min(MAX_BANDS) {
+            let pos = ((b as f32 + 0.5) * scale - 0.5).clamp(0.0, last);
+            new.envelope[b] = level_between(&old.envelope, old.bands, pos);
+        }
     }
 
     /// Sets the envelope followers' Attack and Release times, in
@@ -330,16 +456,17 @@ impl Vocoder {
     /// Vocodes one piece: the mono `voice` and the stereo `carrier` in, the
     /// stereo wet signal written to `out`. Every slice is the same length.
     pub(crate) fn process(&mut self, voice: &[f32], carrier: [&[f32]; 2], out: [&mut [f32]; 2]) {
-        let (attack, release) = (self.attack, self.release);
+        let (attack, release, freeze) = (self.attack, self.release, self.freeze);
         let live = self.live;
         let [carrier_l, carrier_r] = carrier;
         let [out_l, out_r] = out;
         let samples = voice.iter().zip(carrier_l.iter().zip(carrier_r)).zip(out_l.iter_mut().zip(out_r.iter_mut()));
         for ((&v, (&cl, &cr)), (ol, or)) in samples {
             let c = [cl, cr];
-            let new = self.banks[live].tick(v, c, attack, release);
+            let formant = self.formant.next(self.formant_target);
+            let new = self.banks[live].tick(v, c, attack, release, freeze, formant);
             let y = if self.fade < 1.0 {
-                let old = self.banks[1 - live].tick(v, c, attack, release);
+                let old = self.banks[1 - live].tick(v, c, attack, release, freeze, formant);
                 self.fade = (self.fade + self.fade_step).min(1.0);
                 let w = self.fade;
                 [old[0] + w * (new[0] - old[0]), old[1] + w * (new[1] - old[1])]
@@ -374,6 +501,85 @@ impl Vocoder {
     pub(crate) fn is_crossfading(&self) -> bool {
         self.fade < 1.0
     }
+
+    /// The live bank's envelope levels.
+    #[cfg(test)]
+    pub(crate) fn envelopes(&self) -> [f32; MAX_BANDS] {
+        self.banks[self.live].envelope
+    }
+
+    /// The formant shift now, in semitones, part way through a glide or not.
+    #[cfg(test)]
+    pub(crate) fn formant(&self) -> f32 {
+        self.formant.value
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Phase 1 vocoder, for comparison
+// ---------------------------------------------------------------------------
+
+/// The vocoder's processing exactly as it was before formant shift and
+/// freeze, kept as a reference: with those at rest, the vocoder must give
+/// the same samples, bit for bit.
+#[cfg(test)]
+pub(crate) mod phase1 {
+    use super::{Bank, MAX_BANDS, Vocoder};
+
+    #[allow(clippy::needless_range_loop)]
+    fn tick(bank: &mut Bank, voice: f32, carrier: [f32; 2], attack: f32, release: f32) -> [f32; 2] {
+        let bands = bank.bands.min(MAX_BANDS);
+
+        let mut x = [voice; MAX_BANDS];
+        bank.analysis[0].tick(&bank.coeffs, &mut x, bands);
+        bank.analysis[1].tick(&bank.coeffs, &mut x, bands);
+        for b in 0..bands {
+            let level = x[b].abs();
+            let env = bank.envelope[b];
+            let coef = if level > env { attack } else { release };
+            bank.envelope[b] = env + coef * (level - env);
+        }
+
+        let mut out = [0.0; 2];
+        for (ch, slot) in out.iter_mut().enumerate() {
+            let mut y = [carrier[ch]; MAX_BANDS];
+            let [first, second] = &mut bank.synthesis[ch];
+            first.tick(&bank.coeffs, &mut y, bands);
+            second.tick(&bank.coeffs, &mut y, bands);
+            let mut sum = 0.0;
+            for b in 0..bands {
+                sum += y[b] * bank.envelope[b];
+            }
+            *slot = sum * bank.level;
+        }
+        out
+    }
+
+    /// [`Vocoder::process`] as it was in Phase 1.
+    pub(crate) fn process(vocoder: &mut Vocoder, voice: &[f32], carrier: [&[f32]; 2], out: [&mut [f32]; 2]) {
+        let (attack, release) = (vocoder.attack, vocoder.release);
+        let live = vocoder.live;
+        let [carrier_l, carrier_r] = carrier;
+        let [out_l, out_r] = out;
+        let samples = voice.iter().zip(carrier_l.iter().zip(carrier_r)).zip(out_l.iter_mut().zip(out_r.iter_mut()));
+        for ((&v, (&cl, &cr)), (ol, or)) in samples {
+            let c = [cl, cr];
+            let new = tick(&mut vocoder.banks[live], v, c, attack, release);
+            let y = if vocoder.fade < 1.0 {
+                let old = tick(&mut vocoder.banks[1 - live], v, c, attack, release);
+                vocoder.fade = (vocoder.fade + vocoder.fade_step).min(1.0);
+                let w = vocoder.fade;
+                [old[0] + w * (new[0] - old[0]), old[1] + w * (new[1] - old[1])]
+            } else {
+                new
+            };
+            *ol = y[0];
+            *or = y[1];
+        }
+        if vocoder.fade >= 1.0 {
+            vocoder.banks[1 - live] = Bank::silent();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -383,6 +589,7 @@ impl Vocoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{level_at, noise, sine};
 
     const BAND_COUNTS: [usize; 5] = [8, 12, 16, 24, 32];
 
@@ -411,7 +618,7 @@ mod tests {
         let bank = &mut vocoder.banks[live];
         for i in 0..len {
             let x = (0.5 * (2.0 * PI * freq * i as f64 / sample_rate).sin()) as f32;
-            let _ = bank.tick(x, [0.0, 0.0], attack, release);
+            let _ = bank.tick(x, [0.0, 0.0], attack, release, false, 0.0);
             if i >= len - measured {
                 for (sum, &env) in sums.iter_mut().zip(&bank.envelope) {
                     *sum += f64::from(env);
@@ -537,5 +744,241 @@ mod tests {
         assert_eq!(bank.envelope[3].to_bits(), 0);
         assert_eq!(bank.analysis[1].ic2[5].to_bits(), 0);
         assert!((bank.synthesis[1][0].ic1[2] - 0.25).abs() < f32::EPSILON);
+    }
+
+    /// The vocoder's loudest point, in bands from band `band` of `bands`,
+    /// with a sine at that band's centre as the voice, a formant shift of
+    /// `semitones`, and a carrier of tones at every quarter band from six
+    /// bands below to six above. Found to a fraction of a quarter band by
+    /// fitting a parabola to the log levels around the loudest tone.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn response_peak(sample_rate: f64, bands: usize, band: usize, semitones: f32) -> f64 {
+        let len = (0.5 * sample_rate) as usize;
+        let centre = band_centre_hz(band, bands);
+        let per_band = bank_span_semitones() / bands as f64;
+        let tones: Vec<(f64, f64)> = (-24..=24)
+            .map(|quarter| f64::from(quarter) / 4.0)
+            .map(|at| (at, centre * (at * per_band / 12.0).exp2()))
+            .filter(|&(_, freq)| freq > 60.0 && freq < 0.45 * sample_rate)
+            .collect();
+        let carrier: Vec<f32> = (0..len)
+            .map(|i| {
+                let t = i as f64 / sample_rate;
+                let sum: f64 = tones.iter().enumerate().map(|(k, &(_, freq))| 0.05 * (2.0 * PI * freq * t + 2.4 * k as f64).sin()).sum();
+                sum as f32
+            })
+            .collect();
+        let voice = sine(len, centre, sample_rate, 0.5);
+        let mut vocoder = Vocoder::new(sample_rate, bands, 3.0, 40.0);
+        vocoder.rest_formant(semitones);
+        let (mut l, mut r) = (vec![0.0; len], vec![0.0; len]);
+        vocoder.process(&voice, [&carrier, &carrier], [&mut l, &mut r]);
+        let levels: Vec<f64> = tones.iter().map(|&(_, freq)| level_at(&l[len / 4..], freq, sample_rate).ln()).collect();
+        let p = (0..levels.len()).max_by(|&a, &b| levels[a].total_cmp(&levels[b])).unwrap_or(0);
+        let mut at = tones[p].0;
+        if p > 0 && p + 1 < levels.len() {
+            let (a, b, c) = (levels[p - 1], levels[p], levels[p + 1]);
+            at += 0.25 * 0.5 * (a - c) / (a - 2.0 * b + c);
+        }
+        at
+    }
+
+    /// Formant shift moves the voice's energy by the set amount: a shift of
+    /// a whole number of bands' worth of semitones moves the vocoder's
+    /// loudest point by that many bands, up or down, at every band count
+    /// (12 semitones is about 2.2 bands at 16 bands).
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn formant_shift_moves_energy_by_the_set_amount() {
+        let cases: [(f64, usize, &[i32]); 6] = [
+            (48_000.0, 8, &[-1, 1]),
+            (48_000.0, 12, &[-1, 1]),
+            (48_000.0, 16, &[-2, -1, 1, 2]),
+            (44_100.0, 16, &[-2, 2]),
+            (96_000.0, 24, &[-3, 3]),
+            (48_000.0, 32, &[-4, -1, 4]),
+        ];
+        for (sample_rate, bands, shifts) in cases {
+            let band = bands / 2;
+            let per_band = bank_span_semitones() / bands as f64;
+            let unshifted = response_peak(sample_rate, bands, band, 0.0);
+            assert!(unshifted.abs() < 0.05, "{bands} bands at {sample_rate} Hz: unshifted, the peak is {unshifted} bands off");
+            for &whole in shifts {
+                let semitones = (f64::from(whole) * per_band) as f32;
+                let moved = response_peak(sample_rate, bands, band, semitones) - unshifted;
+                assert!(
+                    (moved - f64::from(whole)).abs() < 0.05,
+                    "{bands} bands at {sample_rate} Hz, {semitones} st: moved {moved:.3} bands, not {whole}"
+                );
+            }
+        }
+    }
+
+    /// The level-weighted mean band of `levels`.
+    #[allow(clippy::cast_precision_loss)]
+    fn centre_of_mass(levels: &[f32]) -> f64 {
+        let total: f64 = levels.iter().map(|&l| f64::from(l)).sum();
+        levels.iter().enumerate().map(|(i, &l)| i as f64 * f64::from(l)).sum::<f64>() / total
+    }
+
+    /// Between whole bands too, formant shift moves the band levels by
+    /// exactly the set amount: their centre of mass moves by the shift in
+    /// semitones over the semitones per band, for every half semitone from
+    /// −12 to 12 and every band count, and none of the level is lost.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn formant_shift_moves_the_band_levels_by_the_set_amount() {
+        for bands in BAND_COUNTS {
+            let mut vocoder = Vocoder::new(48_000.0, bands, 3.0, 40.0);
+            let bank = &mut vocoder.banks[0];
+            let middle = (bands / 2) as f32;
+            // A peak in the middle band, half as much either side: clear of
+            // either end of the bank however far it moves.
+            for (b, env) in bank.envelope.iter_mut().enumerate().take(bands) {
+                *env = (1.0 - 0.5 * (b as f32 - middle).abs()).max(0.0);
+            }
+            let before = centre_of_mass(&bank.envelope[..bands]);
+            let total: f32 = bank.envelope.iter().sum();
+            for step in -24..=24 {
+                let semitones = 0.5 * step as f32;
+                let shifted = bank.shifted_levels(semitones);
+                let moved = centre_of_mass(&shifted[..bands]) - before;
+                let expected = f64::from(semitones) * bands as f64 / bank_span_semitones();
+                assert!((moved - expected).abs() < 1e-3, "{bands} bands, {semitones} st: moved {moved}, not {expected}");
+                let kept: f32 = shifted.iter().sum();
+                assert!((kept - total).abs() < 1e-4, "{bands} bands, {semitones} st: the levels add to {kept}, not {total}");
+            }
+        }
+    }
+
+    /// A shift of exactly one band's worth of semitones moves each level to
+    /// the next band up, exactly; a shift past the bank leaves silence.
+    #[test]
+    #[allow(clippy::cast_possible_truncation)]
+    fn a_one_band_shift_moves_each_level_one_band() {
+        let mut vocoder = Vocoder::new(48_000.0, 16, 3.0, 40.0);
+        let bank = &mut vocoder.banks[0];
+        for (b, env) in bank.envelope.iter_mut().enumerate().take(16) {
+            *env = 0.01 * (b as f32 + 1.0);
+        }
+        let one_band = (bank_span_semitones() / 16.0) as f32;
+        let up = bank.shifted_levels(one_band);
+        assert!(up[0].abs() < 1e-6, "band 0 took a level from below the bank: {}", up[0]);
+        for b in 1..16 {
+            assert!((up[b] - bank.envelope[b - 1]).abs() < 1e-5, "band {b}: {} against {}", up[b], bank.envelope[b - 1]);
+        }
+        let down = bank.shifted_levels(-one_band);
+        for b in 0..15 {
+            assert!((down[b] - bank.envelope[b + 1]).abs() < 1e-5, "band {b}: {} against {}", down[b], bank.envelope[b + 1]);
+        }
+        assert!(down[15].abs() < 1e-6, "band 15 took a level from above the bank: {}", down[15]);
+    }
+
+    /// The formant shift glides to a new setting over a few tens of
+    /// milliseconds, and lands on it.
+    #[test]
+    fn the_formant_shift_glides() {
+        let mut vocoder = Vocoder::new(48_000.0, 16, 3.0, 40.0);
+        let silence = vec![0.0f32; 48];
+        let (mut l, mut r) = (vec![0.0; 48], vec![0.0; 48]);
+        vocoder.set_formant(12.0);
+        vocoder.process(&silence, [&silence, &silence], [&mut l, &mut r]);
+        let early = vocoder.formant();
+        assert!(early > 0.0 && early < 12.0, "after 1 ms: {early}");
+        for _ in 0..300 {
+            vocoder.process(&silence, [&silence, &silence], [&mut l, &mut r]);
+        }
+        assert_eq!(vocoder.formant().to_bits(), 12.0f32.to_bits(), "after 300 ms: {}", vocoder.formant());
+        vocoder.set_formant(f32::NAN);
+        assert_eq!(vocoder.formant_target.to_bits(), 0.0f32.to_bits());
+        vocoder.set_formant(99.0);
+        assert!((vocoder.formant_target - 12.0).abs() < f32::EPSILON);
+    }
+
+    /// Freeze holds every band's level exactly while the voice moves on, or
+    /// stops, and the frozen output keeps sounding steadily. Let go, the
+    /// levels follow the voice again.
+    #[test]
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    fn freeze_holds_the_band_levels_steady() {
+        const SR: f64 = 48_000.0;
+        let tone = |freq: f64, len: usize| -> Vec<f32> {
+            (0..len).map(|i| (0.5 * (2.0 * PI * freq * i as f64 / SR).sin()) as f32).collect()
+        };
+        let mut vocoder = Vocoder::new(SR, 16, 3.0, 40.0);
+        let carrier = noise(4_800, 0.5, 3);
+        let (mut l, mut r) = (vec![0.0; 4_800], vec![0.0; 4_800]);
+        vocoder.process(&tone(band_centre_hz(5, 16), 4_800), [&carrier, &carrier], [&mut l, &mut r]);
+        vocoder.set_freeze(true);
+        let held = vocoder.envelopes();
+        assert!(held[5] > 0.2, "band 5 barely moved ({})", held[5]);
+
+        // Another vowel, then silence: the levels do not move at all, and
+        // the output keeps the same loudness, block after block.
+        let rms = |s: &[f32]| (s.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / s.len() as f64).sqrt();
+        let mut loudness = Vec::new();
+        for voice in [tone(band_centre_hz(11, 16), 4_800), vec![0.0; 4_800], vec![0.0; 4_800]] {
+            vocoder.process(&voice, [&carrier, &carrier], [&mut l, &mut r]);
+            assert_eq!(vocoder.envelopes(), held, "the frozen levels moved");
+            loudness.push(rms(&l));
+        }
+        for &level in &loudness {
+            assert!(level > 1e-3, "the frozen sound is silent: {loudness:?}");
+            assert!((level / loudness[0] - 1.0).abs() < 0.05, "the frozen sound is not steady: {loudness:?}");
+        }
+
+        // Let go: the levels follow the silent voice down.
+        vocoder.set_freeze(false);
+        vocoder.process(&[0.0; 4_800], [&carrier, &carrier], [&mut l, &mut r]);
+        assert!(vocoder.envelopes()[5] < 0.1 * held[5], "the levels did not follow again");
+    }
+
+    /// A band-count change while frozen keeps the held sound: the new bank
+    /// starts from the held levels at the same places on the log scale.
+    #[test]
+    fn freeze_holds_across_a_band_count_change() {
+        let mut vocoder = Vocoder::new(48_000.0, 16, 3.0, 40.0);
+        let sine = mean_envelopes(48_000.0, 16, band_centre_hz(8, 16));
+        for (env, &level) in vocoder.banks[0].envelope.iter_mut().zip(&sine) {
+            #[allow(clippy::cast_possible_truncation)]
+            let level = level as f32;
+            *env = level;
+        }
+        vocoder.set_freeze(true);
+        vocoder.set_bands(32);
+        let carried = vocoder.envelopes();
+        // Band 8 of 16 covers bands 16 and 17 of 32.
+        let loudest = (0..32).max_by(|&a, &b| carried[a].total_cmp(&carried[b])).unwrap_or(0);
+        assert!((16..=17).contains(&loudest), "the held peak moved to band {loudest} of 32: {carried:?}");
+        assert!(carried[loudest] > 0.1, "the held level was lost: {carried:?}");
+    }
+
+    /// With the formant shift at 0 and freeze off, the vocoder gives the
+    /// same samples as the Phase 1 vocoder, bit for bit, through a
+    /// band-count crossfade and at every sample rate.
+    #[test]
+    fn at_rest_the_vocoder_is_the_phase_1_vocoder() {
+        for sample_rate in [44_100.0, 48_000.0, 96_000.0] {
+            let len = 9_000;
+            let voice = noise(len, 0.4, 11);
+            let carrier = [noise(len, 0.5, 5), noise(len, 0.5, 9)];
+            let mut now = Vocoder::new(sample_rate, 16, 3.0, 40.0);
+            let mut then = Vocoder::new(sample_rate, 16, 3.0, 40.0);
+            let mut outs = [[vec![0.0; len], vec![0.0; len]], [vec![0.0; len], vec![0.0; len]]];
+            for (start, end, bands) in [(0, 3_000, 16), (3_000, 6_000, 32), (6_000, len, 8)] {
+                now.set_bands(bands);
+                then.set_bands(bands);
+                let [a, b] = &mut outs;
+                let ([al, ar], [bl, br]) = (a, b);
+                let c = [&carrier[0][start..end], &carrier[1][start..end]];
+                now.process(&voice[start..end], c, [&mut al[start..end], &mut ar[start..end]]);
+                phase1::process(&mut then, &voice[start..end], c, [&mut bl[start..end], &mut br[start..end]]);
+            }
+            assert!(outs[0][0].iter().any(|&x| x != 0.0), "silent at {sample_rate} Hz");
+            for ch in 0..2 {
+                let same = outs[0][ch].iter().zip(&outs[1][ch]).all(|(a, b)| a.to_bits() == b.to_bits());
+                assert!(same, "channel {ch} differs from the Phase 1 vocoder at {sample_rate} Hz");
+            }
+        }
     }
 }
