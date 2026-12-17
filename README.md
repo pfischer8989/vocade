@@ -61,6 +61,14 @@ Every pull request and push to `main` runs:
 - **faceplate**: renders `ui/main.slint` headless with the pinned
   `slint-viewer` and uploads the PNGs.
 
+CI builds clap-validator from source at upstream commit `91ee840`
+(`CLAP_VALIDATOR_REV` in `.github/workflows/ci.yml`) rather than using the
+0.4.1 release binaries. Those binaries hang in the `preset-discovery-crawl`
+and `preset-discovery-load` tests on any plugin with two or more factory
+presets, as Vocade has. `91ee840` is the upstream commit that fixes that
+hang, a few commits after the release. CI can go back to a release binary
+once one includes the fix.
+
 ## macOS
 
 The macOS bundle is ad-hoc signed only. It is not signed with a Developer ID

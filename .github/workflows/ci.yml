@@ -22,9 +22,10 @@ env:
   # clap-validator is built from source at a pinned commit: the 0.4.1 release
   # binaries (0.4.1-127-g152b982) deadlock in preset-discovery-crawl and
   # preset-discovery-load on any plugin with two or more presets bundled in
-  # the plugin, which Vocade's factory presets are. 91ee840 is that release
-  # plus the upstream fix ("Fix deadlock in the preset discovery metadata
-  # receiver"). Go back to a release binary once one includes the fix.
+  # the plugin, which Vocade's factory presets are. 91ee840 is the upstream
+  # commit that fixes it ("Fix deadlock in the preset discovery metadata
+  # receiver"), a few commits after that release. Go back to a release
+  # binary once one includes the fix.
   CLAP_VALIDATOR_GIT: https://github.com/free-audio/clap-validator
   CLAP_VALIDATOR_REV: 91ee84082fdb4aeb1d8cdc96a285a886333ca895
   # The faceplate screenshots use the official slint-viewer of the pinned Slint
