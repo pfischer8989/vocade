@@ -25,9 +25,11 @@
 //!   at the Attack and Release times. A band-count change while frozen
 //!   starts the new bank from the held levels. After a reset (a project
 //!   opened, the host restarting the plugin) there are no levels to hold,
-//!   so Freeze, on at the reset, first catches the voice: each band rises
-//!   with it, without falling, until the voice drops 20 dB below the
-//!   loudest band, and then holds.
+//!   so Freeze, on at the reset, first catches the voice: the envelope
+//!   followers follow it at the Attack and Release times until the summed
+//!   band level has stayed above silence (−40 dB) for the Attack time plus
+//!   5 ms, and then hold, inside the first sound rather than on its first
+//!   sample. A noise floor below that level never sets the hold.
 //!
 //! Coefficients are worked out when the bank is configured and when the
 //! Attack or Release time moves, never per sample, and nothing here
@@ -75,9 +77,14 @@ const MAX_FORMANT_SEMITONES: f32 = 12.0;
 /// finite number.
 const FALLBACK_SAMPLE_RATE: f64 = 48_000.0;
 
-/// How far below the loudest band level the voice's peak in a piece must
-/// fall for Freeze, catching the voice after a reset, to hold: 20 dB.
-const CAUGHT_DROP: f32 = 0.1;
+/// The summed band level above which Freeze, catching the voice after a
+/// reset, hears a sound: −40 dB.
+const CATCH_LEVEL: f32 = 0.01;
+
+/// How long past the Attack time the summed band level must stay above
+/// [`CATCH_LEVEL`] before Freeze, catching the voice, holds, in
+/// milliseconds.
+const CATCH_SETTLE_MS: f64 = 5.0;
 
 /// `sample_rate`, or [`FALLBACK_SAMPLE_RATE`] when it is not usable.
 pub(crate) fn usable_sample_rate(sample_rate: f64) -> f64 {
@@ -355,6 +362,9 @@ pub(crate) struct Vocoder {
     /// True from a reset until Freeze, on at the reset, has caught the
     /// voice; cleared by any piece processed with Freeze off.
     catching: bool,
+    /// While catching, how many samples in a row the summed band level has
+    /// been above [`CATCH_LEVEL`].
+    caught: u32,
 }
 
 impl Vocoder {
@@ -375,6 +385,7 @@ impl Vocoder {
             formant_target: 0.0,
             freeze: false,
             catching: true,
+            caught: 0,
         };
         vocoder.reset(sample_rate, bands, attack_ms, release_ms);
         vocoder
@@ -397,6 +408,7 @@ impl Vocoder {
         self.set_times(attack_ms, release_ms);
         self.formant = Glide::at(self.formant_target, self.sample_rate);
         self.catching = true;
+        self.caught = 0;
     }
 
     /// Sets the formant shift, in semitones (−12 to 12): it glides there
@@ -473,9 +485,9 @@ impl Vocoder {
         if !self.freeze {
             self.catching = false;
         }
-        let catching = self.catching;
-        let (attack, release, freeze) =
-            if catching { (self.attack, 0.0, false) } else { (self.attack, self.release, self.freeze) };
+        let (attack, release) = (self.attack, self.release);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let settle = ((self.attack_ms + CATCH_SETTLE_MS) * 1e-3 * self.sample_rate) as u32;
         let live = self.live;
         let [carrier_l, carrier_r] = carrier;
         let [out_l, out_r] = out;
@@ -483,6 +495,7 @@ impl Vocoder {
         for ((&v, (&cl, &cr)), (ol, or)) in samples {
             let c = [cl, cr];
             let formant = self.formant.next(self.formant_target);
+            let freeze = self.freeze && !self.catching;
             let new = self.banks[live].tick(v, c, attack, release, freeze, formant);
             let y = if self.fade < 1.0 {
                 let old = self.banks[1 - live].tick(v, c, attack, release, freeze, formant);
@@ -494,12 +507,10 @@ impl Vocoder {
             };
             *ol = y[0];
             *or = y[1];
-        }
-        if catching {
-            let loudest = self.banks[live].envelope.iter().fold(0.0f32, |a, &e| a.max(e));
-            let voice_peak = voice.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
-            if voice_peak < CAUGHT_DROP * loudest {
-                self.catching = false;
+            if self.catching {
+                let level: f32 = self.banks[live].envelope.iter().sum();
+                self.caught = if level > CATCH_LEVEL { self.caught + 1 } else { 0 };
+                self.catching = self.caught < settle;
             }
         }
         if self.fade >= 1.0 {

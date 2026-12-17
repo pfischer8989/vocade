@@ -970,9 +970,11 @@ mod tests {
     }
 
     /// A project saved with Freeze on reopens with nothing to hold, so it
-    /// catches the first vowel spoken and holds that: once the vowel ends
-    /// the band levels stay put and the frozen sound is as loud as the live
-    /// vowel was, rather than silent.
+    /// catches the first vowel spoken over a −65 dB noise floor and holds
+    /// that: the floor alone does not set the hold, the held levels are
+    /// those of the first vowel as an unfrozen instance hears it, and a
+    /// second, different vowel moves none of them. A hold that kept the
+    /// loudest level of every sound would take on the second vowel's bands.
     #[test]
     #[allow(clippy::cast_precision_loss)]
     fn a_project_reopened_frozen_holds_the_first_vowel() {
@@ -981,25 +983,50 @@ mod tests {
         sidechain_carrier(&saved);
         saved.freeze.set_value(true);
         let blob = encode_state(&saved);
-        let rms = |s: &[f32]| (s.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / s.len() as f64).sqrt();
-        let vowel = three_tones(PART);
-        let silence = [vec![0.0; PART], vec![0.0; PART]];
+
+        let floor = noise(4 * PART, 0.001, 9);
+        let [first_vowel, _] = three_tones(PART);
+        let second_vowel: Vec<f32> =
+            sine(PART, 400.0, SR, 0.25).iter().zip(&sine(PART, 3_000.0, SR, 0.2)).map(|(a, b)| a + b).collect();
+        let mono: Vec<f32> = [vec![0.0; PART], first_vowel, second_vowel, vec![0.0; PART]]
+            .concat()
+            .iter()
+            .zip(&floor)
+            .map(|(v, n)| v + n)
+            .collect();
+        let part = |i: usize| {
+            let ch = mono[i * PART..(i + 1) * PART].to_vec();
+            [ch.clone(), ch]
+        };
         let carrier = carrier(PART, SR);
+        let rms = |s: &[f32]| (s.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / s.len() as f64).sqrt();
+        let total = |levels: &[f32]| levels.iter().sum::<f32>();
 
         let mut live = Rig::new(SR, 512, sidechain_carrier);
-        let spoken = rms(&live.run(&vowel, &carrier, 512)[0][PART / 2..]);
-        assert!(spoken > 1e-3, "the live vowel is silent");
+        live.run(&part(0), &carrier, 512);
+        live.run(&part(1), &carrier, 512);
+        let first = live.state().vocoder.envelopes();
+        live.run(&part(2), &carrier, 512);
+        let second = live.state().vocoder.envelopes();
+        let second_only = (0..first.len())
+            .filter(|&b| first[b] < 0.1 * second[b])
+            .max_by(|&a, &b| second[a].total_cmp(&second[b]))
+            .expect("the second vowel has a band of its own");
+        assert!(second[second_only] > 0.05, "the second vowel's own band is quiet: {second:?}");
 
         let mut reopened = Rig::new(SR, 512, |p| assert!(decode_state(p, &blob), "the saved state did not load"));
         assert!(reopened.params.freeze.value(), "Freeze did not come back on");
-        reopened.run(&vowel, &carrier, 512);
-        reopened.run(&silence, &carrier, 512);
+        reopened.run(&part(0), &carrier, 512);
+        reopened.run(&part(1), &carrier, 512);
         let held = reopened.state().vocoder.envelopes();
-        for _ in 0..2 {
-            let frozen = rms(&reopened.run(&silence, &carrier, 512)[0]);
-            assert_eq!(reopened.state().vocoder.envelopes(), held, "the frozen levels moved");
-            assert!(frozen > 0.5 * spoken && frozen < 2.0 * spoken, "frozen at {frozen}, the live vowel at {spoken}");
+        let ratio = total(&held) / total(&first);
+        assert!((0.6..1.4).contains(&ratio), "held {held:?}, the first vowel {first:?}");
+        for i in 2..4 {
+            let frozen = rms(&reopened.run(&part(i), &carrier, 512)[0]);
+            assert_eq!(reopened.state().vocoder.envelopes(), held, "the frozen levels moved in part {i}");
+            assert!(frozen > 1e-3, "the frozen sound is silent in part {i}");
         }
+        assert!(held[second_only] < 0.3 * second[second_only], "the hold took on the second vowel: {held:?}");
     }
 
     // -----------------------------------------------------------------------
