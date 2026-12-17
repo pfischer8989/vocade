@@ -89,7 +89,7 @@ export component Knob inherits Rectangle {
     property <float> norm: Plate.norm-of(param);
     property <angle> pointer: (135 + 270 * norm) * 1deg;
     property <float> wheel-step: steps > 1 ? 1 / (steps - 1) : 0.02;
-    property <length> cx: width / 2;
+    property <length> cx: root.width / 2;
     property <length> cy: 48px;
     property <length> ring: 30px;
     property <length> dial: 44px;
@@ -366,8 +366,8 @@ export component BandMeter inherits Rectangle {
     property <int> segments: 16;
     property <length> pad: 8px;
     property <length> gap: count > 24 ? 3px : 4px;
-    property <length> bar-width: (width - 2 * pad - (count - 1) * gap) / count;
-    property <length> segment: (height - 2 * pad - (segments - 1) * 2px) / segments;
+    property <length> bar-width: (root.width - 2 * pad - (count - 1) * gap) / count;
+    property <length> segment: (root.height - 2 * pad - (segments - 1) * 2px) / segments;
 
     for band in root.count: bar := Rectangle {
         property <float> level: Plate.band-levels[band];
@@ -395,7 +395,7 @@ component MeterColumn inherits Rectangle {
     in property <float> level;
 
     property <int> segments: 33;
-    property <length> segment: (height - (segments - 1) * 2px) / segments;
+    property <length> segment: (root.height - (segments - 1) * 2px) / segments;
 
     for s in root.segments: Rectangle {
         y: root.height - (s + 1) * root.segment - s * 2px;
@@ -417,7 +417,7 @@ export component LevelMeter inherits Rectangle {
 
     property <length> pad: 8px;
     property <length> top: pad;
-    property <length> span: height - 2 * pad - 14px;
+    property <length> span: root.height - 2 * pad - 14px;
 
     // The height of `db` on the scale, from the top.
     pure function mark(db: float) -> length {
