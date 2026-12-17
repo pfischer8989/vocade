@@ -55,6 +55,21 @@ pub(crate) fn buzz(len: usize, freq: f64, sample_rate: f64) -> Vec<f32> {
         .collect()
 }
 
+/// A deterministic white noise, `len` samples spread evenly from
+/// −`amplitude` to `amplitude`: a xorshift generator started from `seed`.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_wrap)]
+pub(crate) fn noise(len: usize, amplitude: f32, seed: u32) -> Vec<f32> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            amplitude * (x as i32) as f32 / 2_147_483_648.0
+        })
+        .collect()
+}
+
 /// The largest absolute sample in any channel.
 pub(crate) fn peak(channels: &[Vec<f32>]) -> f32 {
     channels.iter().flatten().fold(0.0f32, |m, s| m.max(s.abs()))

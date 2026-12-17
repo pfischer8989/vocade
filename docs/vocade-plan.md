@@ -81,7 +81,7 @@ flowchart LR
   MIX --> OUT[Main out]
 ```
 
-## Parameters (Phase 1)
+## Parameters
 
 Parameter IDs are grouped in blocks of 100 so each section has room to grow, as the contract requires: vocoder 100–199, carrier 200–299, character 300–399, output 900–999. The exact table (names, ranges, defaults, units and choice order) is pinned by a contract test; changing any of it is an "Escalate to Paul" item.
 
@@ -105,7 +105,29 @@ The table Paul approved, as `src/params.rs` declares it and its contract test pi
 | 900 | Dry/Wet | Output | 0 to 100 | 100 | % |
 | 901 | Output Level | Output | −24 to +12 | 0 | dB |
 
-Note names count middle C (MIDI note 60) as C4. The character block (300–399) stays empty until Phase 2 adds formant shift, unvoiced pass-through, freeze, drive and dark tone; unison and glide join the carrier block then. Voice Mode is in the table from Phase 1, and the Phase 1 carrier plays it: up to 8 notes in Poly, one in Mono or Legato.
+Note names count middle C (MIDI note 60) as C4. Voice Mode is in the table from Phase 1, and the Phase 1 carrier plays it: up to 8 notes in Poly, one in Mono or Legato.
+
+### The character section (Phase 2)
+
+The character block, proposed with the Phase 2 character pull request for Paul to approve; once merged it is part of the saved-project contract like the table above. Every default leaves the sound exactly as it was before the character section. Unison and glide join the carrier block with the next Phase 2 pull request.
+
+| ID | Name | Section | Range | Default | Unit |
+|---|---|---|---|---|---|
+| 300 | Formant | Character | −12 to +12, linear | 0 | st |
+| 301 | Unvoiced | Character | 0 to 100, linear | 0 (off) | % |
+| 302 | Freeze | Character | off / on | off | |
+| 303 | Drive | Character | 0 to 100, linear | 0 (off) | % |
+| 304 | Dark Tone | Character | 0 to 100, linear | 0 (off) | % |
+| 305 | Low Emphasis | Character | 0 to +12, linear | 0 (off) | dB |
+
+- **Formant:** shifts the voice's band levels up (a smaller throat) or down (a larger one) the carrier's bands, by remapping the levels, so it adds no latency. Between bands the level is interpolated in a straight line.
+- **Unvoiced:** the level of a copy of the voice high-passed at 3 kHz, mixed into the vocoded signal before Drive. It is gated by how noisy the voice is (the share of its level above 3 kHz): shut below a quarter, open from a half. At 100 % the consonants come through at their own level.
+- **Freeze:** holds every band's level. The voice is still analysed while frozen, so letting go carries on from the held levels at the Attack and Release times. Held levels are not saved: a project opened with Freeze on (or a host restart while it is on) starts with nothing to hold, so Freeze first catches the next sound: the bands follow the voice at the Attack and Release times until the sum of every band's envelope has stayed above 0.01 (about −40 dB, summed) for the Attack time plus 5 ms, then hold, inside that first sound. Broadband noise spreads over every band, so a noise floor sets the hold from about −46 dBFS at 16 bands and about −49 dBFS at 32: the trigger point moves a little with the band count. The unvoiced pass-through still follows the live voice.
+- **Drive:** saturation after the vocoder: a gain of up to 30 dB into a `tanh` curve, with the level brought down as the gain rises (1/√gain). The saturated signal blends in over the first quarter of the control and has fully taken over from there, so no sample gets out louder than 1.
+- **Dark Tone:** a 2-pole low-pass after Drive whose cutoff falls from 16 kHz to 700 Hz on a log scale; it blends in over the first eighth of the control.
+- **Low Emphasis:** a low shelf at 150 Hz after Dark Tone, lifting the lows by up to 12 dB.
+
+Each control glides over about 10 ms, so moving it never clicks.
 
 ## Roadmap
 
@@ -127,7 +149,7 @@ Done when: the tests above pass in CI, the CPU budgets hold, and Paul has played
 
 ### Phase 2: character and the full carrier
 
-- Formant shift, unvoiced pass-through, freeze, drive and dark tone.
+- Formant shift, unvoiced pass-through, freeze, drive and dark tone (with low emphasis), first.
 - Carrier unison and glide (polyphony and mono/legato came with the Phase 1 carrier).
 Done when: each stage has tests (freeze holds steady, formant shift moves energy by the set amount, the unvoiced path opens on noise and stays shut on vowels, drive stays bounded), the CPU budgets still hold, and Paul approves the character by ear.
 

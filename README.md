@@ -11,17 +11,20 @@ plan is [docs/vocade-plan.md](docs/vocade-plan.md).
 
 ## Status
 
-Phase 1 is under way. Vocade has its I/O layout (the voice on the main
-stereo input, an optional carrier on a stereo sidechain input, a note input,
-stereo out), its parameter table, pinned by a contract test, and the
-filter-bank vocoder: the voice, summed to mono, drives 8 to 32 bands that
-shape the carrier, with Dry/Wet and Output Level. The carrier is the built-in
-synth or, with Carrier set to Sidechain, another track. The built-in carrier
-blends a band-limited saw, pulse and noise with a sub an octave down, plays
-up to eight notes from the note input (Poly, Mono or Legato), and in robot
-mode holds Robot Pitch (C2 by default) while no note is held, so the voice
-speaks with no MIDI at all. The editor window is a placeholder until the
-faceplate pull request, which waits for Paul's visual sign-off.
+Phase 1 is in place and Phase 2 is under way. Vocade has its I/O layout
+(the voice on the main stereo input, an optional carrier on a stereo
+sidechain input, a note input, stereo out), its parameter table, pinned by a
+contract test, and the filter-bank vocoder: the voice, summed to mono, drives
+8 to 32 bands that shape the carrier, with Dry/Wet and Output Level. The
+carrier is the built-in synth or, with Carrier set to Sidechain, another
+track. The built-in carrier blends a band-limited saw, pulse and noise with a
+sub an octave down, plays up to eight notes from the note input (Poly, Mono
+or Legato), and in robot mode holds Robot Pitch (C2 by default) while no note
+is held, so the voice speaks with no MIDI at all. The character section adds
+Formant, Unvoiced (the voice's own consonants mixed back in), Freeze, Drive,
+Dark Tone and Low Emphasis; at their defaults they leave the sound as it
+was. The editor window is a placeholder until the faceplate pull request,
+which waits for Paul's visual sign-off.
 
 ## Building
 
