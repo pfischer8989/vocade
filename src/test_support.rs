@@ -65,6 +65,25 @@ pub(crate) fn largest_step(signal: &[f32]) -> f32 {
     signal.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()))
 }
 
+/// The level of `freq` Hz in `signal` at `sample_rate`, as the peak of the
+/// sine it stands for: a sine of amplitude 0.5 at `freq` reads 0.5. The
+/// signal is seen through a Blackman–Harris window, so a strong tone a few
+/// tens of hertz away (with a few thousand samples) barely shows.
+#[allow(clippy::cast_precision_loss)]
+pub(crate) fn level_at(signal: &[f32], freq: f64, sample_rate: f64) -> f64 {
+    let last = signal.len().saturating_sub(1).max(1) as f64;
+    let (mut re, mut im, mut weight) = (0.0, 0.0, 0.0);
+    for (i, &x) in signal.iter().enumerate() {
+        let t = TAU * i as f64 / last;
+        let w = 0.358_75 - 0.488_29 * t.cos() + 0.141_28 * (2.0 * t).cos() - 0.011_68 * (3.0 * t).cos();
+        let phase = TAU * freq * i as f64 / sample_rate;
+        re += w * f64::from(x) * phase.cos();
+        im -= w * f64::from(x) * phase.sin();
+        weight += w;
+    }
+    2.0 * re.hypot(im) / weight
+}
+
 // ---------------------------------------------------------------------------
 // Rig
 // ---------------------------------------------------------------------------
@@ -100,15 +119,34 @@ impl Rig {
     /// output starts as NaN, so a sample `process` leaves unwritten is
     /// caught.
     pub(crate) fn run(&mut self, voice: &[Vec<f32>; 2], carrier: &[Vec<f32>; 2], block: usize) -> [Vec<f32>; 2] {
-        self.render(voice, Some(carrier), block)
+        self.render(voice, Some(carrier), block, &[])
     }
 
     /// As [`Self::run`], with no sidechain in the buffer at all.
     pub(crate) fn run_without_sidechain(&mut self, voice: &[Vec<f32>; 2], block: usize) -> [Vec<f32>; 2] {
-        self.render(voice, None, block)
+        self.render(voice, None, block, &[])
     }
 
-    fn render(&mut self, voice: &[Vec<f32>; 2], carrier: Option<&[Vec<f32>; 2]>, block: usize) -> [Vec<f32>; 2] {
+    /// As [`Self::run`], with the MIDI messages of `notes` (sample, message)
+    /// on the note input, each in the block it falls in.
+    pub(crate) fn play(
+        &mut self,
+        voice: &[Vec<f32>; 2],
+        carrier: &[Vec<f32>; 2],
+        block: usize,
+        notes: &[(usize, MidiMessage)],
+    ) -> [Vec<f32>; 2] {
+        self.render(voice, Some(carrier), block, notes)
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn render(
+        &mut self,
+        voice: &[Vec<f32>; 2],
+        carrier: Option<&[Vec<f32>; 2]>,
+        block: usize,
+        notes: &[(usize, MidiMessage)],
+    ) -> [Vec<f32>; 2] {
         let len = voice[0].len();
         assert_eq!(voice[1].len(), len, "both voice channels the same length");
         let mut out = [vec![f32::NAN; len], vec![f32::NAN; len]];
@@ -128,6 +166,9 @@ impl Rig {
                 AudioBuffer::from_slices_checked(&ins, &mut outs, n)
             };
             let mut ctx = ProcessContext::new(self.sample_rate, n);
+            for &(at, message) in notes.iter().filter(|(at, _)| (start..end).contains(at)) {
+                ctx.midi.push((at - start) as u32, message);
+            }
             let status = Vocade::process(&mut self.state, &self.params, &mut buffer, &mut ctx);
             assert_eq!(status, ProcessStatus::Continue);
             start = end;

@@ -11,11 +11,13 @@
 //!   by the voice's level in it;
 //! - the carrier is the stereo sidechain input when Carrier is Sidechain, or
 //!   the built-in carrier when it is Built-in, never a blend of the two;
+//! - the built-in carrier (`src/carrier.rs`) blends a band-limited saw,
+//!   pulse and noise with a sub an octave down, plays up to eight notes from
+//!   the note input (Poly, Mono or Legato), and in robot mode holds Robot
+//!   Pitch while no note is held;
 //! - Dry/Wet blends the voice back in, and Output Level is applied last.
 //!
-//! The built-in carrier synth is not written yet (`src/carrier.rs`): until the
-//! next Phase 1 pull request it is silent, so with Carrier on Built-in the
-//! wet signal is silent. `vision.md` says what is built so far.
+//! `vision.md` says what is built so far.
 //!
 //! ```bash
 //! cargo aura build --clap --release
@@ -32,7 +34,7 @@ mod vocoder;
 
 pub use params::{BandCount, CarrierSource, SubShape, VocadeParams, VoiceMode};
 
-use carrier::BuiltInCarrier;
+use carrier::{BuiltInCarrier, NoteInput};
 use vocoder::{Vocoder, usable_sample_rate};
 
 // ---------------------------------------------------------------------------
@@ -101,7 +103,7 @@ impl Scratch {
 /// A value that follows its target with a one-pole glide, and lands on it
 /// exactly once it is within [`GLIDE_SNAP`] of it.
 #[derive(Clone, Copy)]
-struct Glide {
+pub(crate) struct Glide {
     value: f32,
     coef: f32,
 }
@@ -109,13 +111,13 @@ struct Glide {
 impl Glide {
     /// A glide resting at `value`, at `sample_rate`.
     #[allow(clippy::cast_possible_truncation)]
-    fn at(value: f32, sample_rate: f64) -> Self {
+    pub(crate) fn at(value: f32, sample_rate: f64) -> Self {
         let samples = (GLIDE_SECONDS * sample_rate).max(1.0);
         Self { value, coef: (1.0 - (-1.0 / samples).exp()) as f32 }
     }
 
     #[inline]
-    fn next(&mut self, target: f32) -> f32 {
+    pub(crate) fn next(&mut self, target: f32) -> f32 {
         let next = self.value + self.coef * (target - self.value);
         self.value = if (target - next).abs() <= GLIDE_SNAP { target } else { next };
         self.value
@@ -152,7 +154,7 @@ impl DspState {
         let t = Targets::read(params);
         Self {
             vocoder: Vocoder::new(sample_rate, t.bands, t.attack_ms, t.release_ms),
-            built_in: BuiltInCarrier::new(sample_rate),
+            built_in: BuiltInCarrier::new(params, sample_rate),
             sidechain: Glide::at(t.sidechain, sample_rate),
             mix: Glide::at(t.mix, sample_rate),
             gain: Glide::at(t.gain, sample_rate),
@@ -166,7 +168,7 @@ impl DspState {
         let sample_rate = usable_sample_rate(sample_rate);
         let t = Targets::read(params);
         self.vocoder.reset(sample_rate, t.bands, t.attack_ms, t.release_ms);
-        self.built_in.reset(sample_rate);
+        self.built_in.reset(params, sample_rate);
         self.sidechain = Glide::at(t.sidechain, sample_rate);
         self.mix = Glide::at(t.mix, sample_rate);
         self.gain = Glide::at(t.gain, sample_rate);
@@ -174,8 +176,15 @@ impl DspState {
     }
 
     /// Processes samples `start..start + len` of `buffer`, `len` at most
-    /// [`PIECE`].
-    fn process_piece(&mut self, params: &VocadeParams, buffer: &mut AudioBuffer<'_, f32>, start: usize, len: usize) {
+    /// [`PIECE`], playing the note events of `notes` that fall in it.
+    fn process_piece(
+        &mut self,
+        params: &VocadeParams,
+        buffer: &mut AudioBuffer<'_, f32>,
+        notes: &mut NoteInput<'_>,
+        start: usize,
+        len: usize,
+    ) {
         let end = start + len;
         let t = Targets::read(params);
         self.vocoder.set_bands(t.bands);
@@ -196,9 +205,17 @@ impl DspState {
 
         // The carrier: the sidechain or the built-in carrier, never a blend.
         // A change of source glides across in about 10 ms so it does not
-        // click; at rest the share is exactly 1 or 0.
+        // click; at rest the share is exactly 1 or 0. While only the
+        // sidechain is heard, the built-in carrier follows the notes without
+        // rendering them.
         let (built_in_l, built_in_r) = (&mut s.built_in_l[..len], &mut s.built_in_r[..len]);
-        self.built_in.render(params, built_in_l, built_in_r);
+        if t.sidechain >= 1.0 && self.sidechain.value >= 1.0 {
+            self.built_in.skip(params, notes, start, len);
+            built_in_l.fill(0.0);
+            built_in_r.fill(0.0);
+        } else {
+            self.built_in.render(params, notes, start, built_in_l, built_in_r);
+        }
         let pairs = carrier_l.iter_mut().zip(carrier_r.iter_mut()).zip(built_in_l.iter().zip(built_in_r.iter()));
         for ((cl, cr), (&bl, &br)) in pairs {
             let w = self.sidechain.next(t.sidechain);
@@ -307,15 +324,19 @@ impl PluginLogic for Vocade {
         state: &mut Self::DspState,
         params: &Self::Params,
         buffer: &mut AudioBuffer<'_, f32>,
-        _context: &mut ProcessContext,
+        context: &mut ProcessContext,
     ) -> ProcessStatus {
         let samples = buffer.num_samples();
+        let mut notes = NoteInput::new(context.midi.as_slice(), context.notes.as_slice());
         let mut start = 0;
         while start < samples {
             let len = PIECE.min(samples - start);
-            state.process_piece(params, buffer, start, len);
+            state.process_piece(params, buffer, &mut notes, start, len);
             start += len;
         }
+        // A note event at or past the end of the block plays before the
+        // next one.
+        state.built_in.finish(params, &mut notes);
         ProcessStatus::Continue
     }
 }
@@ -437,13 +458,86 @@ mod tests {
         assert_ne!(out[0], out[1], "the stereo carrier lost its image");
     }
 
-    /// The built-in carrier is not written yet, so with Carrier on Built-in
-    /// the wet signal is silent: the sidechain is never blended in.
+    /// The level of the second half of `out`, as its peak.
+    fn settled_peak(out: &[Vec<f32>; 2]) -> f32 {
+        peak(&[out[0][LEN / 2..].to_vec(), out[1][LEN / 2..].to_vec()])
+    }
+
+    /// With the default patch and no MIDI at all, robot mode speaks: the
+    /// voice comes out printed on the built-in carrier at Robot Pitch.
     #[test]
-    fn the_built_in_carrier_is_silent_until_it_is_written() {
+    fn robot_mode_speaks_with_no_midi() {
         let mut rig = Rig::new(SR, 512, |_| {});
+        let out = rig.run_without_sidechain(&voice(LEN), 512);
+        let level = settled_peak(&out);
+        assert!(level > 0.01, "the robot voice is silent (peak {level})");
+        assert!(level < 2.0, "the robot voice is too loud (peak {level})");
+    }
+
+    /// With robot mode off and no note held, the built-in carrier is silent,
+    /// so the wet signal is: the sidechain is never blended in.
+    #[test]
+    fn with_robot_mode_off_and_no_notes_the_wet_signal_is_silent() {
+        let mut rig = Rig::new(SR, 512, |p| p.robot_mode.set_value(false));
         let out = rig.run(&voice(LEN), &carrier(LEN, SR), 512);
         assert_eq!(peak(&out), 0.0);
+    }
+
+    /// A note on the note input plays the built-in carrier while it is held,
+    /// with robot mode off: the voice comes out printed on it, and fades
+    /// away after the note ends.
+    #[test]
+    fn a_note_plays_the_built_in_carrier() {
+        let mut rig = Rig::new(SR, 512, |p| p.robot_mode.set_value(false));
+        let notes = [(1_000, MidiMessage::note_on(0, 48, 100)), (6_000, MidiMessage::note_off(0, 48, 0))];
+        let silent = [vec![0.0; LEN], vec![0.0; LEN]];
+        let out = rig.play(&voice(LEN), &silent, 512, &notes);
+        let part = |range: std::ops::Range<usize>| peak(&[out[0][range.clone()].to_vec(), out[1][range].to_vec()]);
+        let held = part(2_000..6_000);
+        assert!(held > 0.01, "the note is silent (peak {held})");
+        assert_eq!(part(0..1_000), 0.0, "sound before the note");
+        // After the note's own short ramp, only the synthesis bank's
+        // ringing is left, dying away.
+        let after = part(10_000..LEN);
+        assert!(after < held * 1e-3, "sound long after the note ended (peak {after}, against {held})");
+    }
+
+    /// With Carrier on Sidechain, notes and robot mode are not heard: the
+    /// sidechain replaces the built-in carrier entirely. Switching back to
+    /// Built-in brings in the note still held.
+    #[test]
+    fn the_sidechain_replaces_the_built_in_carrier() {
+        let notes = [(1_000, MidiMessage::note_on(0, 60, 100))];
+        let silent = [vec![0.0; LEN], vec![0.0; LEN]];
+        let mut rig = Rig::new(SR, 512, sidechain_carrier);
+        let out = rig.play(&voice(LEN), &silent, 512, &notes);
+        assert_eq!(peak(&out), 0.0, "the built-in carrier leaked into the sidechain");
+
+        rig.params.carrier.set_value(CarrierSource::BuiltIn);
+        let out = rig.run(&voice(LEN), &silent, 512);
+        assert!(settled_peak(&out) > 0.01, "the held note did not come back");
+    }
+
+    /// Notes reach the carrier from CLAP note events (which arrive as MIDI)
+    /// and at their sample offsets, in every block size: a note held from
+    /// sample 3 000 sounds at the same place whatever the block size.
+    #[test]
+    fn notes_play_at_their_sample_offsets_in_every_block_size() {
+        let notes = [(3_000, MidiMessage::note_on(0, 48, 100)), (9_000, MidiMessage::note_off(0, 48, 0))];
+        let outs: Vec<[Vec<f32>; 2]> = BLOCK_SIZES
+            .iter()
+            .map(|&block| {
+                let mut rig = Rig::new(SR, block, |p| p.robot_mode.set_value(false));
+                let out = rig.play(&voice(LEN), &carrier(LEN, SR), block, &notes);
+                assert_eq!(peak(&[out[0][..3_000].to_vec()]), 0.0, "block {block}: sound before the note");
+                assert!(peak(&out) > 0.01, "block {block}: the note is silent");
+                out
+            })
+            .collect();
+        for (block, out) in BLOCK_SIZES.iter().zip(&outs).skip(1) {
+            let differs = out.iter().flatten().zip(outs[0].iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-6);
+            assert!(!differs, "block {block} plays the note differently from block {}", BLOCK_SIZES[0]);
+        }
     }
 
     /// With Carrier on Sidechain and no sidechain connected, or a silent
@@ -460,27 +554,54 @@ mod tests {
         assert_eq!(peak(&out), 0.0);
     }
 
-    /// The output is finite and bounded at every sample rate and block size,
-    /// at the most bands with the fastest envelopes, and at the defaults.
+    /// The output is finite and bounded at every sample rate and block size:
+    /// with the sidechain carrier at the defaults and at the most bands with
+    /// the fastest envelopes; with the built-in carrier in robot mode at the
+    /// defaults; and with eight notes on the built-in carrier, every level at
+    /// full, the most bands, the fastest envelopes and +12 dB out.
     #[test]
     fn output_is_finite_and_bounded_at_every_rate_and_block_size() {
-        let settings: [fn(&VocadeParams); 2] = [sidechain_carrier, |p| {
-            sidechain_carrier(p);
-            p.bands.set_value(BandCount::ThirtyTwo);
-            p.attack.set_value(0.5);
-            p.release.set_value(5.0);
-            p.output_level.set_value(12.0);
-        }];
-        for setup in settings {
+        let chord: Vec<(usize, MidiMessage)> = (0..8).map(|i| (100 * i, MidiMessage::note_on(0, 36 + 7 * i as u8, 100))).collect();
+        let settings: [(&str, fn(&VocadeParams), &[(usize, MidiMessage)]); 4] = [
+            ("sidechain", sidechain_carrier, &[]),
+            (
+                "sidechain, harsh",
+                |p| {
+                    sidechain_carrier(p);
+                    p.bands.set_value(BandCount::ThirtyTwo);
+                    p.attack.set_value(0.5);
+                    p.release.set_value(5.0);
+                    p.output_level.set_value(12.0);
+                },
+                &[],
+            ),
+            ("robot", |_| {}, &[]),
+            (
+                "eight notes, harsh",
+                |p| {
+                    p.bands.set_value(BandCount::ThirtyTwo);
+                    p.attack.set_value(0.5);
+                    p.release.set_value(5.0);
+                    p.output_level.set_value(12.0);
+                    for level in [&p.saw_level, &p.pulse_level, &p.noise_level, &p.sub_level] {
+                        level.set_value(100.0);
+                    }
+                    p.pulse_width.set_value(5.0);
+                    p.sub_shape.set_value(SubShape::Square);
+                },
+                chord.as_slice(),
+            ),
+        ];
+        for (name, setup, notes) in settings {
             for sample_rate in SAMPLE_RATES {
                 for block in BLOCK_SIZES {
                     let mut rig = Rig::new(sample_rate, block, setup);
-                    let out = rig.run(&voice(LEN), &carrier(LEN, sample_rate), block);
-                    let what = format!("{sample_rate} Hz, block {block}");
-                    assert!(out.iter().flatten().all(|s| s.is_finite()), "non-finite output at {what}");
+                    let out = rig.play(&voice(LEN), &carrier(LEN, sample_rate), block, notes);
+                    let what = format!("{name}, {sample_rate} Hz, block {block}");
+                    assert!(out.iter().flatten().all(|s| s.is_finite()), "non-finite output: {what}");
                     let level = peak(&out);
-                    assert!(level < 8.0, "output peak {level} at {what}");
-                    assert!(level > 0.001, "silent output at {what}");
+                    assert!(level < 8.0, "output peak {level}: {what}");
+                    assert!(level > 0.001, "silent output: {what}");
                 }
             }
         }
@@ -608,7 +729,8 @@ mod tests {
     }
 
     /// `process` makes no heap allocation, with the sidechain connected,
-    /// through a band-count change and moves of every parameter it reads.
+    /// through a band-count change, moves of every parameter it reads, and
+    /// notes on the built-in carrier in every Voice Mode, past eight at once.
     #[test]
     fn process_does_not_allocate() {
         const LEN: usize = 10_000;
@@ -622,24 +744,77 @@ mod tests {
         let mut out = vec![vec![0.0f32; LEN]; 2];
         let mut out_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
         let mut buffer = AudioBuffer::from_slices_checked_with_sidechain(&in_refs, &mut out_refs, LEN, 2, 2);
-        let mut ctx = ProcessContext::new(48_000.0, LEN);
+        // Every context is filled before counting: filling one allocates.
+        let quiet = ProcessContext::new(48_000.0, LEN);
+        let mut chord = ProcessContext::new(48_000.0, LEN);
+        for i in 0..10u8 {
+            chord.midi.push(u32::from(i) * 300, MidiMessage::note_on(0, 40 + 3 * i, 100));
+        }
+        chord.midi.push(4_000, MidiMessage::note_off(0, 43, 0));
+        // Past the end of the block: played before the next one.
+        chord.midi.push(10_010, MidiMessage::note_on(0, 90, 100));
+        let mut release = ProcessContext::new(48_000.0, LEN);
+        release.midi.push(500, MidiMessage::control_change(0, 123, 0));
+        release.notes.push(NoteEvent::off(700, -1, -1, 0.0));
+        let mut ctxs = [quiet, chord, release];
         let (statuses, allocations) = count_allocations(|| {
-            let mut statuses = [ProcessStatus::Error; 4];
-            statuses[0] = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
+            let mut statuses = [ProcessStatus::Error; 7];
+            let [quiet, chord, release] = &mut ctxs;
+            statuses[0] = Vocade::process(&mut state, &params, &mut buffer, quiet);
             params.bands.set_value(BandCount::ThirtyTwo);
             params.attack.set_value(20.0);
             params.release.set_value(500.0);
-            statuses[1] = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
+            statuses[1] = Vocade::process(&mut state, &params, &mut buffer, chord);
             params.carrier.set_value(CarrierSource::BuiltIn);
             params.dry_wet.set_value(40.0);
             params.output_level.set_value(-12.0);
-            statuses[2] = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
+            statuses[2] = Vocade::process(&mut state, &params, &mut buffer, chord);
             params.bands.set_value(BandCount::Eight);
-            statuses[3] = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
+            params.voice_mode.set_value(VoiceMode::Mono);
+            params.saw_level.set_value(30.0);
+            params.pulse_level.set_value(80.0);
+            params.pulse_width.set_value(20.0);
+            params.noise_level.set_value(60.0);
+            params.sub_level.set_value(90.0);
+            params.sub_shape.set_value(SubShape::Square);
+            statuses[3] = Vocade::process(&mut state, &params, &mut buffer, chord);
+            params.voice_mode.set_value(VoiceMode::Legato);
+            params.robot_pitch.set_value(60);
+            statuses[4] = Vocade::process(&mut state, &params, &mut buffer, chord);
+            statuses[5] = Vocade::process(&mut state, &params, &mut buffer, release);
+            params.robot_mode.set_value(false);
+            statuses[6] = Vocade::process(&mut state, &params, &mut buffer, quiet);
             statuses
         });
         assert!(statuses.iter().all(|&s| s == ProcessStatus::Continue));
         assert_eq!(allocations, 0, "process allocated");
+    }
+
+    /// The carrier settings come back from a saved state: a fresh instance
+    /// loaded with it plays the same notes exactly as the one that saved it.
+    #[test]
+    fn carrier_settings_survive_a_state_round_trip() {
+        let setup = |p: &VocadeParams| {
+            p.saw_level.set_value(40.0);
+            p.pulse_level.set_value(70.0);
+            p.pulse_width.set_value(30.0);
+            p.noise_level.set_value(0.0);
+            p.sub_level.set_value(60.0);
+            p.sub_shape.set_value(SubShape::Square);
+            p.robot_pitch.set_value(41);
+            p.voice_mode.set_value(VoiceMode::Legato);
+        };
+        let saved = VocadeParams::default();
+        setup(&saved);
+        let blob = encode_state(&saved);
+        let mut original = Rig::new(SR, 512, setup);
+        let mut restored = Rig::new(SR, 512, |p| assert!(decode_state(p, &blob), "the saved state did not load"));
+        let notes = [(4_000, MidiMessage::note_on(0, 50, 100)), (6_000, MidiMessage::note_on(0, 57, 100))];
+        let silent = [vec![0.0; LEN], vec![0.0; LEN]];
+        let a = original.play(&voice(LEN), &silent, 512, &notes);
+        let b = restored.play(&voice(LEN), &silent, 512, &notes);
+        assert!(peak(&a) > 0.01, "the carrier is silent");
+        assert_eq!(a, b, "the restored carrier plays differently");
     }
 
     // -----------------------------------------------------------------------
@@ -654,6 +829,10 @@ mod tests {
         fails_past: f64,
     }
 
+    /// vision.md, "Default patch: 16 bands, built-in carrier playing one
+    /// note, no unison".
+    const DEFAULT_PATCH_CPU_BUDGET: CpuBudget = CpuBudget { budget: 5.0, fails_past: 15.0 };
+
     /// vision.md, "Sidechain carrier at the most bands, every stage on".
     const SIDECHAIN_CPU_BUDGET: CpuBudget = CpuBudget { budget: 10.0, fails_past: 25.0 };
 
@@ -662,12 +841,13 @@ mod tests {
     /// About 2 s at 48 kHz.
     const CPU_BLOCKS: usize = 188;
 
-    /// Times `process`, with the parameters `setup` sets, on a stereo voice
-    /// and a stereo sidechain carrier at [`SR`] for [`CPU_BLOCKS`] blocks:
-    /// the share of one core it takes, in percent, from the fastest of a few
-    /// runs, as the others lost time to something else.
+    /// Times `process`, with the parameters `setup` sets and the notes
+    /// `keys` held from the first sample, on a stereo voice and a stereo
+    /// sidechain carrier at [`SR`] for [`CPU_BLOCKS`] blocks: the share of
+    /// one core it takes, in percent, from the fastest of a few runs, as the
+    /// others lost time to something else.
     #[allow(clippy::cast_precision_loss)]
-    fn cpu_percent(setup: impl FnOnce(&VocadeParams)) -> f64 {
+    fn cpu_percent(setup: impl FnOnce(&VocadeParams), keys: &[u8]) -> f64 {
         use std::time::Instant;
 
         let params = VocadeParams::default();
@@ -687,6 +867,9 @@ mod tests {
         let runs = if cfg!(debug_assertions) { 1 } else { 5 };
         for _ in 0..runs {
             Vocade::reset(&mut state, &params, &config);
+            for &key in keys {
+                ctx.midi.push(0, MidiMessage::note_on(0, key, 100));
+            }
             let start = Instant::now();
             for _ in 0..CPU_BLOCKS {
                 let _ = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
@@ -731,13 +914,27 @@ mod tests {
     /// [`SIDECHAIN_CPU_BUDGET`]'s limit.
     #[test]
     fn sidechain_carrier_fits_the_cpu_budget() {
-        let percent = cpu_percent(|p| {
-            sidechain_carrier(p);
-            p.bands.set_value(BandCount::ThirtyTwo);
-            p.dry_wet.set_value(80.0);
-            p.output_level.set_value(-3.0);
-        });
+        let percent = cpu_percent(
+            |p| {
+                sidechain_carrier(p);
+                p.bands.set_value(BandCount::ThirtyTwo);
+                p.dry_wet.set_value(80.0);
+                p.output_level.set_value(-3.0);
+            },
+            &[],
+        );
         report_cpu("sidechain carrier at 32 bands, every stage on", percent, &SIDECHAIN_CPU_BUDGET);
+    }
+
+    /// Times the default patch (16 bands, the built-in carrier with its
+    /// default blend of saw, noise and sine sub) playing one held note, C3,
+    /// and prints the share of one core it takes to CI's log. Unison comes
+    /// in Phase 2. As with the sidechain case, only the release build in CI
+    /// fails, past [`DEFAULT_PATCH_CPU_BUDGET`]'s limit.
+    #[test]
+    fn default_patch_fits_the_cpu_budget() {
+        let percent = cpu_percent(|_| {}, &[48]);
+        report_cpu("default patch, 16 bands, built-in carrier playing one note", percent, &DEFAULT_PATCH_CPU_BUDGET);
     }
 }
 
