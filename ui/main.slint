@@ -155,7 +155,9 @@ export component AppWindow inherits Window {
             { at: 0.7808, name: "4k" },
             { at: 1.0, name: "12 kHz" }
         ]: Text {
-            x: 20px + 734px * mark.at - 30px;
+            // The end labels line up with the outer columns' edges rather
+            // than centring on them, so they stay inside the panel.
+            x: 20px + 734px * mark.at - (mark.at == 0 ? 0px : (mark.at == 1 ? 60px : 30px));
             y: 178px;
             width: 60px;
             height: 14px;
