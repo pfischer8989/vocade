@@ -1,12 +1,21 @@
 //! Vocade — a dark, robotic vocoder: a CLAP plugin on AURA.
 //!
-//! Phase 1 has begun: the I/O layout (the voice on the main stereo input,
-//! an optional carrier on a stereo sidechain input, a note input for the
-//! built-in carrier, stereo out) and the parameter table are in place. The
-//! vocoder engine is not yet: the main input still passes through unchanged,
-//! and no parameter changes the sound. The engine comes in the next Phase 1
-//! pull requests of `docs/vocade-plan.md`. `vision.md` says what is built so
-//! far.
+//! Phase 1 is under way. The plugin has its I/O layout (the voice on the
+//! main stereo input, an optional carrier on a stereo sidechain input, a
+//! note input for the built-in carrier, stereo out), its parameter table and
+//! the filter-bank vocoder engine:
+//!
+//! - the voice, summed to mono, runs through an analysis bank of 8 to 32
+//!   bands with an envelope follower on each band (`src/vocoder.rs`);
+//! - the carrier runs through a matching bank per channel, each band scaled
+//!   by the voice's level in it;
+//! - the carrier is the stereo sidechain input when Carrier is Sidechain, or
+//!   the built-in carrier when it is Built-in, never a blend of the two;
+//! - Dry/Wet blends the voice back in, and Output Level is applied last.
+//!
+//! The built-in carrier synth is not written yet (`src/carrier.rs`): until the
+//! next Phase 1 pull request it is silent, so with Carrier on Built-in the
+//! wet signal is silent. `vision.md` says what is built so far.
 //!
 //! ```bash
 //! cargo aura build --clap --release
@@ -15,11 +24,16 @@
 
 use aura::prelude::*;
 
+mod carrier;
 pub mod params;
 #[cfg(test)]
 mod test_support;
+mod vocoder;
 
 pub use params::{BandCount, CarrierSource, SubShape, VocadeParams, VoiceMode};
+
+use carrier::BuiltInCarrier;
+use vocoder::{Vocoder, usable_sample_rate};
 
 // ---------------------------------------------------------------------------
 // Plugin
@@ -27,17 +41,236 @@ pub use params::{BandCount, CarrierSource, SubShape, VocadeParams, VoiceMode};
 
 pub struct Vocade;
 
-/// The most samples copied through [`DspState::scratch`] at a time. A longer
-/// host block is passed through in pieces of this size, so `process` never
-/// sizes a buffer.
-const SCRATCH_LEN: usize = 4096;
+/// The most samples worked on at a time. A longer host block is processed in
+/// pieces of this size, so `process` never sizes a buffer, and the
+/// parameters are read once per piece.
+const PIECE: usize = 256;
+
+/// How fast Dry/Wet, Output Level and a change of carrier source glide to a
+/// new value, in seconds (a one-pole time constant), so none of them clicks.
+const GLIDE_SECONDS: f64 = 0.01;
+
+/// A glide this close to its target lands on it exactly, so Dry/Wet at 0 and
+/// Output Level at 0 dB settle on exactly 0 and exactly 1.
+const GLIDE_SNAP: f32 = 1e-6;
 
 /// What `process` keeps between calls.
 pub struct DspState {
-    /// One channel of input, copied before it is written to the output, so a
-    /// host that processes in place (the input and output the same buffer)
-    /// reads the input it gave. Sized in `init`, never in `process`.
-    scratch: Vec<f32>,
+    vocoder: Vocoder,
+    built_in: BuiltInCarrier,
+    /// The sidechain's share of the carrier: 1 with Carrier on Sidechain, 0
+    /// on Built-in. It only passes between the two on a change of source.
+    sidechain: Glide,
+    /// The wet share of the output, from Dry/Wet.
+    mix: Glide,
+    /// The output gain, from Output Level.
+    gain: Glide,
+    /// Working buffers for one piece. Sized in `init`, never in `process`.
+    scratch: Box<Scratch>,
+}
+
+/// One piece of every signal `process` works on. The host's inputs are
+/// copied here before any output is written, so a host that processes in
+/// place (an input and an output the same buffer) reads the input it gave.
+struct Scratch {
+    dry_l: [f32; PIECE],
+    dry_r: [f32; PIECE],
+    voice: [f32; PIECE],
+    built_in_l: [f32; PIECE],
+    built_in_r: [f32; PIECE],
+    carrier_l: [f32; PIECE],
+    carrier_r: [f32; PIECE],
+    wet_l: [f32; PIECE],
+    wet_r: [f32; PIECE],
+}
+
+impl Scratch {
+    const SILENT: Self = Self {
+        dry_l: [0.0; PIECE],
+        dry_r: [0.0; PIECE],
+        voice: [0.0; PIECE],
+        built_in_l: [0.0; PIECE],
+        built_in_r: [0.0; PIECE],
+        carrier_l: [0.0; PIECE],
+        carrier_r: [0.0; PIECE],
+        wet_l: [0.0; PIECE],
+        wet_r: [0.0; PIECE],
+    };
+}
+
+/// A value that follows its target with a one-pole glide, and lands on it
+/// exactly once it is within [`GLIDE_SNAP`] of it.
+#[derive(Clone, Copy)]
+struct Glide {
+    value: f32,
+    coef: f32,
+}
+
+impl Glide {
+    /// A glide resting at `value`, at `sample_rate`.
+    #[allow(clippy::cast_possible_truncation)]
+    fn at(value: f32, sample_rate: f64) -> Self {
+        let samples = (GLIDE_SECONDS * sample_rate).max(1.0);
+        Self { value, coef: (1.0 - (-1.0 / samples).exp()) as f32 }
+    }
+
+    #[inline]
+    fn next(&mut self, target: f32) -> f32 {
+        let next = self.value + self.coef * (target - self.value);
+        self.value = if (target - next).abs() <= GLIDE_SNAP { target } else { next };
+        self.value
+    }
+}
+
+/// The parameter values one piece is processed with.
+struct Targets {
+    bands: usize,
+    attack_ms: f64,
+    release_ms: f64,
+    sidechain: f32,
+    mix: f32,
+    gain: f32,
+}
+
+impl Targets {
+    #[allow(clippy::cast_possible_truncation)]
+    fn read(params: &VocadeParams) -> Self {
+        Self {
+            bands: params.bands.value().bands(),
+            attack_ms: params.attack.effective_target(),
+            release_ms: params.release.effective_target(),
+            sidechain: if params.carrier.value() == CarrierSource::Sidechain { 1.0 } else { 0.0 },
+            mix: (params.dry_wet.effective_target() / 100.0).clamp(0.0, 1.0) as f32,
+            gain: 10f64.powf(params.output_level.effective_target() / 20.0) as f32,
+        }
+    }
+}
+
+impl DspState {
+    fn new(params: &VocadeParams, sample_rate: f64) -> Self {
+        let sample_rate = usable_sample_rate(sample_rate);
+        let t = Targets::read(params);
+        Self {
+            vocoder: Vocoder::new(sample_rate, t.bands, t.attack_ms, t.release_ms),
+            built_in: BuiltInCarrier::new(sample_rate),
+            sidechain: Glide::at(t.sidechain, sample_rate),
+            mix: Glide::at(t.mix, sample_rate),
+            gain: Glide::at(t.gain, sample_rate),
+            scratch: Box::new(Scratch::SILENT),
+        }
+    }
+
+    /// Back to silence at `sample_rate`, with every glide resting on its
+    /// parameter's value.
+    fn reset(&mut self, params: &VocadeParams, sample_rate: f64) {
+        let sample_rate = usable_sample_rate(sample_rate);
+        let t = Targets::read(params);
+        self.vocoder.reset(sample_rate, t.bands, t.attack_ms, t.release_ms);
+        self.built_in.reset(sample_rate);
+        self.sidechain = Glide::at(t.sidechain, sample_rate);
+        self.mix = Glide::at(t.mix, sample_rate);
+        self.gain = Glide::at(t.gain, sample_rate);
+        *self.scratch = Scratch::SILENT;
+    }
+
+    /// Processes samples `start..start + len` of `buffer`, `len` at most
+    /// [`PIECE`].
+    fn process_piece(&mut self, params: &VocadeParams, buffer: &mut AudioBuffer<'_, f32>, start: usize, len: usize) {
+        let end = start + len;
+        let t = Targets::read(params);
+        self.vocoder.set_bands(t.bands);
+        self.vocoder.set_times(t.attack_ms, t.release_ms);
+        let s = &mut *self.scratch;
+
+        // Read everything from the host before writing anything.
+        let (dry_l, dry_r) = (&mut s.dry_l[..len], &mut s.dry_r[..len]);
+        copy_input_pair(buffer, Input::Main, start, dry_l, dry_r);
+        let (carrier_l, carrier_r) = (&mut s.carrier_l[..len], &mut s.carrier_r[..len]);
+        copy_input_pair(buffer, Input::Sidechain, start, carrier_l, carrier_r);
+
+        // The voice the vocoder listens to: the main input summed to mono,
+        // at half level so a centred voice keeps its level.
+        for ((v, &l), &r) in s.voice[..len].iter_mut().zip(dry_l.iter()).zip(dry_r.iter()) {
+            *v = 0.5 * (l + r);
+        }
+
+        // The carrier: the sidechain or the built-in carrier, never a blend.
+        // A change of source glides across in about 10 ms so it does not
+        // click; at rest the share is exactly 1 or 0.
+        let (built_in_l, built_in_r) = (&mut s.built_in_l[..len], &mut s.built_in_r[..len]);
+        self.built_in.render(params, built_in_l, built_in_r);
+        let pairs = carrier_l.iter_mut().zip(carrier_r.iter_mut()).zip(built_in_l.iter().zip(built_in_r.iter()));
+        for ((cl, cr), (&bl, &br)) in pairs {
+            let w = self.sidechain.next(t.sidechain);
+            *cl = (1.0 - w) * bl + w * *cl;
+            *cr = (1.0 - w) * br + w * *cr;
+        }
+
+        let (wet_l, wet_r) = (&mut s.wet_l[..len], &mut s.wet_r[..len]);
+        self.vocoder.process(&s.voice[..len], [&*carrier_l, &*carrier_r], [&mut *wet_l, &mut *wet_r]);
+        self.vocoder.flush_denormals();
+
+        // Dry/Wet, then Output Level. At Dry/Wet 0 and 0 dB this is the dry
+        // voice exactly: `dry · 1 + wet · 0`, times 1.
+        let outs = wet_l.iter_mut().zip(wet_r.iter_mut()).zip(dry_l.iter().zip(dry_r.iter()));
+        for ((wl, wr), (&dl, &dr)) in outs {
+            let m = self.mix.next(t.mix);
+            let g = self.gain.next(t.gain);
+            *wl = (dl * (1.0 - m) + *wl * m) * g;
+            *wr = (dr * (1.0 - m) + *wr * m) * g;
+        }
+
+        for ch in 0..buffer.num_main_outputs() {
+            let out = &mut buffer.output(ch)[start..end];
+            match ch {
+                0 => out.copy_from_slice(wet_l),
+                1 => out.copy_from_slice(wet_r),
+                _ => out.fill(0.0),
+            }
+        }
+    }
+}
+
+/// A stereo input bus.
+#[derive(Clone, Copy)]
+enum Input {
+    /// The voice.
+    Main,
+    /// The optional carrier.
+    Sidechain,
+}
+
+impl Input {
+    fn channels(self, buffer: &AudioBuffer<'_, f32>) -> usize {
+        match self {
+            Self::Main => buffer.num_main_inputs(),
+            Self::Sidechain => buffer.num_sidechain_inputs(),
+        }
+    }
+
+    fn channel<'b>(self, buffer: &'b AudioBuffer<'_, f32>, ch: usize) -> &'b [f32] {
+        match self {
+            Self::Main => buffer.main_input(ch),
+            Self::Sidechain => buffer.sidechain_input(ch),
+        }
+    }
+}
+
+/// Copies samples `start..start + left.len()` of `input`'s left and right
+/// channels to `left` and `right`: a mono input to both, and silence when
+/// the bus has no channels.
+fn copy_input_pair(buffer: &AudioBuffer<'_, f32>, input: Input, start: usize, left: &mut [f32], right: &mut [f32]) {
+    let end = start + left.len();
+    let channels = input.channels(buffer);
+    if channels == 0 {
+        left.fill(0.0);
+        right.fill(0.0);
+        return;
+    }
+    let first = input.channel(buffer, 0);
+    let second = if channels > 1 { input.channel(buffer, 1) } else { first };
+    left.copy_from_slice(&first[start..end]);
+    right.copy_from_slice(&second[start..end]);
 }
 
 impl PluginLogic for Vocade {
@@ -62,21 +295,27 @@ impl PluginLogic for Vocade {
         vec![vocade_layout()]
     }
 
-    fn init(_params: &Self::Params, _sample_rate: f64) -> Self::DspState {
-        DspState { scratch: vec![0.0; SCRATCH_LEN] }
+    fn init(params: &Self::Params, sample_rate: f64) -> Self::DspState {
+        DspState::new(params, sample_rate)
     }
 
-    fn reset(state: &mut Self::DspState, _params: &Self::Params, _config: &AudioConfig) {
-        state.scratch.fill(0.0);
+    fn reset(state: &mut Self::DspState, params: &Self::Params, config: &AudioConfig) {
+        state.reset(params, config.sample_rate);
     }
 
     fn process(
         state: &mut Self::DspState,
-        _params: &Self::Params,
+        params: &Self::Params,
         buffer: &mut AudioBuffer<'_, f32>,
         _context: &mut ProcessContext,
     ) -> ProcessStatus {
-        pass_through(&mut state.scratch, buffer);
+        let samples = buffer.num_samples();
+        let mut start = 0;
+        while start < samples {
+            let len = PIECE.min(samples - start);
+            state.process_piece(params, buffer, start, len);
+            start += len;
+        }
         ProcessStatus::Continue
     }
 }
@@ -87,41 +326,35 @@ const fn vocade_layout() -> BusLayout {
     BusLayout::stereo().with_sidechain(ChannelConfig::Stereo)
 }
 
-/// Writes each main input channel to the output channel of the same number,
-/// unchanged, and silence to any output channel with no input. The sidechain
-/// input is not read yet. Copies through `scratch`, a piece at a time, so it
-/// is right when the host processes in place.
-fn pass_through(scratch: &mut [f32], buffer: &mut AudioBuffer<'_, f32>) {
-    let samples = buffer.num_samples();
-    let inputs = buffer.num_main_inputs();
-    let piece = scratch.len().max(1);
-    for ch in 0..buffer.num_main_outputs() {
-        if ch >= inputs {
-            buffer.output(ch)[..samples].fill(0.0);
-            continue;
-        }
-        let mut start = 0;
-        while start < samples {
-            let len = piece.min(samples - start);
-            let scratch = &mut scratch[..len];
-            scratch.copy_from_slice(&buffer.main_input(ch)[start..start + len]);
-            buffer.output(ch)[start..start + len].copy_from_slice(scratch);
-            start += len;
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
-    use crate::test_support::{count_allocations, process_stereo, test_signal};
+    use crate::test_support::{Rig, buzz, count_allocations, largest_step, peak, sine, test_signal};
 
     const SAMPLE_RATES: [f64; 4] = [44_100.0, 48_000.0, 96_000.0, 192_000.0];
-    const BLOCK_SIZES: [usize; 6] = [1, 7, 64, 512, 4096, 10_000];
+    const BLOCK_SIZES: [usize; 5] = [1, 64, 512, 4096, 10_000];
+    /// Long enough for a block past 4096 samples and the piece size.
+    const LEN: usize = 12_000;
+
+    fn sidechain_carrier(params: &VocadeParams) {
+        params.carrier.set_value(CarrierSource::Sidechain);
+    }
+
+    /// A stereo voice: [`test_signal`] on each side.
+    fn voice(len: usize) -> [Vec<f32>; 2] {
+        [test_signal(len, 0.0), test_signal(len, 1.0)]
+    }
+
+    /// A stereo carrier: a band-limited buzz, a little different on each
+    /// side.
+    fn carrier(len: usize, sample_rate: f64) -> [Vec<f32>; 2] {
+        [buzz(len, 110.0, sample_rate), buzz(len, 111.0, sample_rate)]
+    }
 
     #[test]
     fn identity_is_the_planned_one() {
@@ -151,9 +384,13 @@ mod tests {
         assert_eq!(layout.input_port_count(), 2);
         assert_eq!(layout.output_port_count(), 1);
 
-        let params = VocadeParams::default();
-        let state = Vocade::init(&params, 48_000.0);
-        assert_eq!(Vocade::latency(&state), 0);
+        let setups: [fn(&VocadeParams); 2] = [|_| {}, sidechain_carrier];
+        for setup in setups {
+            let params = VocadeParams::default();
+            setup(&params);
+            let state = Vocade::init(&params, 48_000.0);
+            assert_eq!(Vocade::latency(&state), 0);
+        }
     }
 
     #[test]
@@ -173,50 +410,210 @@ mod tests {
         aura_test::assert_silence(&out);
     }
 
-    /// The input comes out unchanged, bit for bit, at every sample rate and
-    /// block size, including blocks longer than the scratch buffer.
+    /// A silent voice gives silence out, even with a loud carrier on the
+    /// sidechain, at every band count.
     #[test]
-    fn input_passes_through_unchanged() {
+    fn a_silent_voice_gives_silence_over_a_loud_carrier() {
+        let silent = [vec![0.0; LEN], vec![0.0; LEN]];
+        for bands in 0..BandCount::variant_count() {
+            let mut rig = Rig::new(SR, 512, |p| {
+                sidechain_carrier(p);
+                p.bands.set_value(BandCount::from_index(bands));
+            });
+            let out = rig.run(&silent, &carrier(LEN, SR), 512);
+            assert_eq!(peak(&out), 0.0, "{} bands", BandCount::from_index(bands).bands());
+        }
+    }
+
+    /// With Carrier on Sidechain, the sidechain is the carrier: the voice
+    /// comes out printed on it.
+    #[test]
+    fn the_sidechain_carrier_is_vocoded() {
+        let mut rig = Rig::new(SR, 512, sidechain_carrier);
+        let out = rig.run(&voice(LEN), &carrier(LEN, SR), 512);
+        let level = peak(&[out[0][LEN / 2..].to_vec(), out[1][LEN / 2..].to_vec()]);
+        assert!(level > 0.01, "the vocoder is silent (peak {level})");
+        assert!(level < 2.0, "the vocoder is too loud (peak {level})");
+        assert_ne!(out[0], out[1], "the stereo carrier lost its image");
+    }
+
+    /// The built-in carrier is not written yet, so with Carrier on Built-in
+    /// the wet signal is silent: the sidechain is never blended in.
+    #[test]
+    fn the_built_in_carrier_is_silent_until_it_is_written() {
+        let mut rig = Rig::new(SR, 512, |_| {});
+        let out = rig.run(&voice(LEN), &carrier(LEN, SR), 512);
+        assert_eq!(peak(&out), 0.0);
+    }
+
+    /// With Carrier on Sidechain and no sidechain connected, or a silent
+    /// one, the output is silence: never noise or NaN.
+    #[test]
+    fn a_missing_or_silent_sidechain_gives_silence() {
+        let mut rig = Rig::new(SR, 512, sidechain_carrier);
+        let out = rig.run_without_sidechain(&voice(LEN), 512);
+        assert!(out.iter().flatten().all(|s| s.is_finite()));
+        assert_eq!(peak(&out), 0.0);
+
+        let mut rig = Rig::new(SR, 512, sidechain_carrier);
+        let out = rig.run(&voice(LEN), &[vec![0.0; LEN], vec![0.0; LEN]], 512);
+        assert_eq!(peak(&out), 0.0);
+    }
+
+    /// The output is finite and bounded at every sample rate and block size,
+    /// at the most bands with the fastest envelopes, and at the defaults.
+    #[test]
+    fn output_is_finite_and_bounded_at_every_rate_and_block_size() {
+        let settings: [fn(&VocadeParams); 2] = [sidechain_carrier, |p| {
+            sidechain_carrier(p);
+            p.bands.set_value(BandCount::ThirtyTwo);
+            p.attack.set_value(0.5);
+            p.release.set_value(5.0);
+            p.output_level.set_value(12.0);
+        }];
+        for setup in settings {
+            for sample_rate in SAMPLE_RATES {
+                for block in BLOCK_SIZES {
+                    let mut rig = Rig::new(sample_rate, block, setup);
+                    let out = rig.run(&voice(LEN), &carrier(LEN, sample_rate), block);
+                    let what = format!("{sample_rate} Hz, block {block}");
+                    assert!(out.iter().flatten().all(|s| s.is_finite()), "non-finite output at {what}");
+                    let level = peak(&out);
+                    assert!(level < 8.0, "output peak {level} at {what}");
+                    assert!(level > 0.001, "silent output at {what}");
+                }
+            }
+        }
+    }
+
+    /// At Dry/Wet 0 and Output Level 0 dB the voice passes through bit for
+    /// bit, at every sample rate and block size, with the vocoder running on
+    /// a sidechain carrier.
+    #[test]
+    fn dry_wet_at_zero_passes_the_voice_through_unchanged() {
         for sample_rate in SAMPLE_RATES {
             for block in BLOCK_SIZES {
-                let input = [test_signal(block, 0.0), test_signal(block, 1.0)];
-                let out = process_stereo(&input, sample_rate);
+                let mut rig = Rig::new(sample_rate, block, |p| {
+                    sidechain_carrier(p);
+                    p.dry_wet.set_value(0.0);
+                });
+                let input = voice(LEN);
+                let out = rig.run(&input, &carrier(LEN, sample_rate), block);
                 for (ch, (o, i)) in out.iter().zip(&input).enumerate() {
-                    assert!(o.iter().all(|s| s.is_finite()), "non-finite output at {sample_rate} Hz, block {block}");
                     assert_eq!(o, i, "channel {ch} changed at {sample_rate} Hz, block {block}");
                 }
             }
         }
     }
 
-    /// With a carrier on the sidechain, the main input still comes out
-    /// unchanged: the engine that reads the sidechain is not built yet.
+    /// At Dry/Wet 0, Output Level scales the voice.
     #[test]
-    fn sidechain_does_not_reach_the_output_yet() {
-        const LEN: usize = 512;
-        let params = VocadeParams::default();
-        let mut state = Vocade::init(&params, 48_000.0);
-        let config = AudioConfig::new(48_000.0, LEN).with_channels(2, 2).with_sidechain_channels(2);
-        Vocade::reset(&mut state, &params, &config);
-        let voice = [test_signal(LEN, 0.0), test_signal(LEN, 1.0)];
-        let carrier = [test_signal(LEN, 2.0), test_signal(LEN, 3.0)];
-        let in_refs: Vec<&[f32]> = voice.iter().chain(&carrier).map(Vec::as_slice).collect();
-        let mut out = vec![vec![f32::NAN; LEN]; 2];
-        {
-            let mut out_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
-            let mut buffer = AudioBuffer::from_slices_checked_with_sidechain(&in_refs, &mut out_refs, LEN, 2, 2);
-            let mut ctx = ProcessContext::new(48_000.0, LEN);
-            assert_eq!(Vocade::process(&mut state, &params, &mut buffer, &mut ctx), ProcessStatus::Continue);
+    fn output_level_scales_the_output() {
+        let mut rig = Rig::new(SR, 512, |p| {
+            p.dry_wet.set_value(0.0);
+            p.output_level.set_value(-6.0);
+        });
+        let input = voice(LEN);
+        let out = rig.run(&input, &carrier(LEN, SR), 512);
+        #[allow(clippy::cast_possible_truncation)]
+        let gain = 10f64.powf(-6.0 / 20.0) as f32;
+        for (o, i) in out.iter().zip(&input) {
+            for (&o, &i) in o.iter().zip(i) {
+                assert!((o - i * gain).abs() <= 1e-6, "{o} is not {i} at -6 dB");
+            }
         }
-        assert_eq!(out[0], voice[0]);
-        assert_eq!(out[1], voice[1]);
     }
 
-    /// `process` makes no heap allocation, with the sidechain connected.
+    /// Moving Dry/Wet from 0 to 100 % glides: the largest step between
+    /// neighbouring samples stays within that of the dry voice or of a
+    /// steady fully wet run.
+    #[test]
+    fn dry_wet_moves_do_not_click() {
+        let input = voice(LEN);
+        let carrier = carrier(LEN, SR);
+        let half = |signal: &[Vec<f32>; 2], second: bool| {
+            signal.clone().map(|ch| if second { ch[LEN / 2..].to_vec() } else { ch[..LEN / 2].to_vec() })
+        };
+        let mut wet = Rig::new(SR, 512, sidechain_carrier);
+        let wet = wet.run(&input, &carrier, 512);
+
+        let mut rig = Rig::new(SR, 512, |p| {
+            sidechain_carrier(p);
+            p.dry_wet.set_value(0.0);
+        });
+        let first = rig.run(&half(&input, false), &half(&carrier, false), 512);
+        rig.params.dry_wet.set_value(100.0);
+        let second = rig.run(&half(&input, true), &half(&carrier, true), 512);
+        for ch in 0..2 {
+            let joined: Vec<f32> = first[ch].iter().chain(&second[ch]).copied().collect();
+            let limit = largest_step(&input[ch]).max(largest_step(&wet[ch][LEN / 4..])) * 1.5 + 0.01;
+            let step = largest_step(&joined);
+            assert!(step <= limit, "channel {ch}: a step of {step}, past {limit}");
+        }
+    }
+
+    /// Changing the band count crossfades: around the change, the largest
+    /// step between neighbouring samples stays within that of a steady run
+    /// at either band count.
+    #[test]
+    fn band_count_changes_do_not_click() {
+        const HALF: usize = 24_000;
+        let voice = {
+            let tone = |f, a| sine(2 * HALF, f, SR, a);
+            let (a, b, c) = (tone(220.0, 0.25), tone(660.0, 0.2), tone(1_500.0, 0.15));
+            let mono: Vec<f32> = a.iter().zip(&b).zip(&c).map(|((a, b), c)| a + b + c).collect();
+            [mono.clone(), mono]
+        };
+        let carrier = carrier(2 * HALF, SR);
+        let steady = |bands: BandCount| {
+            let mut rig = Rig::new(SR, 512, |p| {
+                sidechain_carrier(p);
+                p.bands.set_value(bands);
+            });
+            let out = rig.run(&voice, &carrier, 512);
+            out.map(|ch| largest_step(&ch[HALF / 2..]))
+        };
+        let changes = [
+            (BandCount::Sixteen, BandCount::ThirtyTwo),
+            (BandCount::ThirtyTwo, BandCount::Eight),
+            (BandCount::Eight, BandCount::Twelve),
+            (BandCount::Twelve, BandCount::TwentyFour),
+            (BandCount::TwentyFour, BandCount::Sixteen),
+        ];
+        for (from, to) in changes {
+            let (before, after) = (steady(from), steady(to));
+            let mut rig = Rig::new(SR, 512, |p| {
+                sidechain_carrier(p);
+                p.bands.set_value(from);
+            });
+            let head = |ch: &Vec<f32>| ch[..HALF].to_vec();
+            let tail = |ch: &Vec<f32>| ch[HALF..].to_vec();
+            let first = rig.run(&[head(&voice[0]), head(&voice[1])], &[head(&carrier[0]), head(&carrier[1])], 512);
+            rig.params.bands.set_value(to);
+            let second = rig.run(&[tail(&voice[0]), tail(&voice[1])], &[tail(&carrier[0]), tail(&carrier[1])], 512);
+            assert_eq!(rig.state().vocoder.bands(), to.bands());
+            for ch in 0..2 {
+                // From well before the change to well after the crossfade.
+                let around: Vec<f32> = first[ch][HALF / 2..].iter().chain(&second[ch][..HALF / 2]).copied().collect();
+                let limit = before[ch].max(after[ch]) * 1.5;
+                let step = largest_step(&around);
+                assert!(
+                    step <= limit,
+                    "{} to {} bands, channel {ch}: a step of {step}, past {limit}",
+                    from.bands(),
+                    to.bands()
+                );
+            }
+        }
+    }
+
+    /// `process` makes no heap allocation, with the sidechain connected,
+    /// through a band-count change and moves of every parameter it reads.
     #[test]
     fn process_does_not_allocate() {
         const LEN: usize = 10_000;
         let params = VocadeParams::default();
+        sidechain_carrier(&params);
         let mut state = Vocade::init(&params, 48_000.0);
         let config = AudioConfig::new(48_000.0, LEN).with_channels(2, 2).with_sidechain_channels(2);
         Vocade::reset(&mut state, &params, &config);
@@ -226,8 +623,22 @@ mod tests {
         let mut out_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
         let mut buffer = AudioBuffer::from_slices_checked_with_sidechain(&in_refs, &mut out_refs, LEN, 2, 2);
         let mut ctx = ProcessContext::new(48_000.0, LEN);
-        let (status, allocations) = count_allocations(|| Vocade::process(&mut state, &params, &mut buffer, &mut ctx));
-        assert_eq!(status, ProcessStatus::Continue);
+        let (statuses, allocations) = count_allocations(|| {
+            let mut statuses = [ProcessStatus::Error; 4];
+            statuses[0] = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
+            params.bands.set_value(BandCount::ThirtyTwo);
+            params.attack.set_value(20.0);
+            params.release.set_value(500.0);
+            statuses[1] = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
+            params.carrier.set_value(CarrierSource::BuiltIn);
+            params.dry_wet.set_value(40.0);
+            params.output_level.set_value(-12.0);
+            statuses[2] = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
+            params.bands.set_value(BandCount::Eight);
+            statuses[3] = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
+            statuses
+        });
+        assert!(statuses.iter().all(|&s| s == ProcessStatus::Continue));
         assert_eq!(allocations, 0, "process allocated");
     }
 
@@ -243,30 +654,33 @@ mod tests {
         fails_past: f64,
     }
 
-    /// The scaffold's budget: passing stereo through must cost next to
-    /// nothing. Phase 1 replaces it with the vocoder's budgets in vision.md.
-    const SCAFFOLD_CPU_BUDGET: CpuBudget = CpuBudget { budget: 1.0, fails_past: 5.0 };
+    /// vision.md, "Sidechain carrier at the most bands, every stage on".
+    const SIDECHAIN_CPU_BUDGET: CpuBudget = CpuBudget { budget: 10.0, fails_past: 25.0 };
 
     const SR: f64 = 48_000.0;
     const CPU_BLOCK: usize = 512;
     /// About 2 s at 48 kHz.
     const CPU_BLOCKS: usize = 188;
 
-    /// Times `process` on a stereo signal at [`SR`] for [`CPU_BLOCKS`] blocks:
+    /// Times `process`, with the parameters `setup` sets, on a stereo voice
+    /// and a stereo sidechain carrier at [`SR`] for [`CPU_BLOCKS`] blocks:
     /// the share of one core it takes, in percent, from the fastest of a few
     /// runs, as the others lost time to something else.
     #[allow(clippy::cast_precision_loss)]
-    fn cpu_percent() -> f64 {
+    fn cpu_percent(setup: impl FnOnce(&VocadeParams)) -> f64 {
         use std::time::Instant;
 
         let params = VocadeParams::default();
+        setup(&params);
         let mut state = Vocade::init(&params, SR);
-        let config = AudioConfig::new(SR, CPU_BLOCK).with_channels(2, 2);
-        let input = [test_signal(CPU_BLOCK, 0.0), test_signal(CPU_BLOCK, 1.0)];
+        let config = AudioConfig::new(SR, CPU_BLOCK).with_channels(2, 2).with_sidechain_channels(2);
+        let [voice_l, voice_r] = voice(CPU_BLOCK);
+        let [carrier_l, carrier_r] = carrier(CPU_BLOCK, SR);
+        let input = [voice_l, voice_r, carrier_l, carrier_r];
         let in_refs: Vec<&[f32]> = input.iter().map(Vec::as_slice).collect();
         let mut out = vec![vec![0.0f32; CPU_BLOCK]; 2];
         let mut out_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
-        let mut buffer = AudioBuffer::from_slices_checked(&in_refs, &mut out_refs, CPU_BLOCK);
+        let mut buffer = AudioBuffer::from_slices_checked_with_sidechain(&in_refs, &mut out_refs, CPU_BLOCK, 2, 2);
         let mut ctx = ProcessContext::new(SR, CPU_BLOCK);
 
         let mut fastest = f64::INFINITY;
@@ -308,14 +722,22 @@ mod tests {
         }
     }
 
-    /// Times the scaffold's stereo pass-through and prints the share of one
-    /// core it takes to CI's log. `cargo test` builds without optimisation,
-    /// so there it only reports; CI runs it again in a release build, where
-    /// it fails past [`SCAFFOLD_CPU_BUDGET`]'s limit.
+    /// Times the sidechain carrier at the most bands with every stage that
+    /// exists so far on (the analysis bank, the envelope followers, the
+    /// synthesis banks, the carrier select, Dry/Wet off its ends and Output
+    /// Level off 0 dB), and prints the share of one core it takes to CI's
+    /// log. `cargo test` builds without optimisation, so there it only
+    /// reports; CI runs it again in a release build, where it fails past
+    /// [`SIDECHAIN_CPU_BUDGET`]'s limit.
     #[test]
-    fn pass_through_fits_the_cpu_budget() {
-        let percent = cpu_percent();
-        report_cpu("stereo pass-through (scaffold)", percent, &SCAFFOLD_CPU_BUDGET);
+    fn sidechain_carrier_fits_the_cpu_budget() {
+        let percent = cpu_percent(|p| {
+            sidechain_carrier(p);
+            p.bands.set_value(BandCount::ThirtyTwo);
+            p.dry_wet.set_value(80.0);
+            p.output_level.set_value(-3.0);
+        });
+        report_cpu("sidechain carrier at 32 bands, every stage on", percent, &SIDECHAIN_CPU_BUDGET);
     }
 }
 
