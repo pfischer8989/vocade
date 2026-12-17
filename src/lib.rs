@@ -969,6 +969,39 @@ mod tests {
         assert!(frozen.freeze.value(), "Freeze did not come back on");
     }
 
+    /// A project saved with Freeze on reopens with nothing to hold, so it
+    /// catches the first vowel spoken and holds that: once the vowel ends
+    /// the band levels stay put and the frozen sound is as loud as the live
+    /// vowel was, rather than silent.
+    #[test]
+    #[allow(clippy::cast_precision_loss)]
+    fn a_project_reopened_frozen_holds_the_first_vowel() {
+        const PART: usize = 12_000;
+        let saved = VocadeParams::default();
+        sidechain_carrier(&saved);
+        saved.freeze.set_value(true);
+        let blob = encode_state(&saved);
+        let rms = |s: &[f32]| (s.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / s.len() as f64).sqrt();
+        let vowel = three_tones(PART);
+        let silence = [vec![0.0; PART], vec![0.0; PART]];
+        let carrier = carrier(PART, SR);
+
+        let mut live = Rig::new(SR, 512, sidechain_carrier);
+        let spoken = rms(&live.run(&vowel, &carrier, 512)[0][PART / 2..]);
+        assert!(spoken > 1e-3, "the live vowel is silent");
+
+        let mut reopened = Rig::new(SR, 512, |p| assert!(decode_state(p, &blob), "the saved state did not load"));
+        assert!(reopened.params.freeze.value(), "Freeze did not come back on");
+        reopened.run(&vowel, &carrier, 512);
+        reopened.run(&silence, &carrier, 512);
+        let held = reopened.state().vocoder.envelopes();
+        for _ in 0..2 {
+            let frozen = rms(&reopened.run(&silence, &carrier, 512)[0]);
+            assert_eq!(reopened.state().vocoder.envelopes(), held, "the frozen levels moved");
+            assert!(frozen > 0.5 * spoken && frozen < 2.0 * spoken, "frozen at {frozen}, the live vowel at {spoken}");
+        }
+    }
+
     // -----------------------------------------------------------------------
     // The character section at rest is the Phase 1 sound
     // -----------------------------------------------------------------------

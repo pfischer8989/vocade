@@ -23,7 +23,11 @@
 //! - Freeze holds every band's level where it is: the envelope followers
 //!   stop following until it is let go, then carry on from the held levels
 //!   at the Attack and Release times. A band-count change while frozen
-//!   starts the new bank from the held levels.
+//!   starts the new bank from the held levels. After a reset (a project
+//!   opened, the host restarting the plugin) there are no levels to hold,
+//!   so Freeze, on at the reset, first catches the voice: each band rises
+//!   with it, without falling, until the voice drops 20 dB below the
+//!   loudest band, and then holds.
 //!
 //! Coefficients are worked out when the bank is configured and when the
 //! Attack or Release time moves, never per sample, and nothing here
@@ -70,6 +74,10 @@ const MAX_FORMANT_SEMITONES: f32 = 12.0;
 /// The sample rate assumed when a host gives one that is not a positive,
 /// finite number.
 const FALLBACK_SAMPLE_RATE: f64 = 48_000.0;
+
+/// How far below the loudest band level the voice's peak in a piece must
+/// fall for Freeze, catching the voice after a reset, to hold: 20 dB.
+const CAUGHT_DROP: f32 = 0.1;
 
 /// `sample_rate`, or [`FALLBACK_SAMPLE_RATE`] when it is not usable.
 pub(crate) fn usable_sample_rate(sample_rate: f64) -> f64 {
@@ -344,6 +352,9 @@ pub(crate) struct Vocoder {
     formant_target: f32,
     /// True while freeze holds the band levels.
     freeze: bool,
+    /// True from a reset until Freeze, on at the reset, has caught the
+    /// voice; cleared by any piece processed with Freeze off.
+    catching: bool,
 }
 
 impl Vocoder {
@@ -363,6 +374,7 @@ impl Vocoder {
             formant: Glide::at(0.0, FALLBACK_SAMPLE_RATE),
             formant_target: 0.0,
             freeze: false,
+            catching: true,
         };
         vocoder.reset(sample_rate, bands, attack_ms, release_ms);
         vocoder
@@ -370,7 +382,8 @@ impl Vocoder {
 
     /// Back to silence at `sample_rate`, with `bands` bands, no crossfade
     /// running and the formant shift resting where it was asked to be.
-    /// Freeze stays as it was set; with silent envelopes it holds silence.
+    /// Freeze stays as it was set; with silent envelopes there is nothing to
+    /// hold, so if it is on it catches the next sound first.
     #[allow(clippy::cast_possible_truncation)]
     pub(crate) fn reset(&mut self, sample_rate: f64, bands: usize, attack_ms: f64, release_ms: f64) {
         self.sample_rate = usable_sample_rate(sample_rate);
@@ -383,6 +396,7 @@ impl Vocoder {
         self.release_ms = f64::NAN;
         self.set_times(attack_ms, release_ms);
         self.formant = Glide::at(self.formant_target, self.sample_rate);
+        self.catching = true;
     }
 
     /// Sets the formant shift, in semitones (−12 to 12): it glides there
@@ -456,7 +470,12 @@ impl Vocoder {
     /// Vocodes one piece: the mono `voice` and the stereo `carrier` in, the
     /// stereo wet signal written to `out`. Every slice is the same length.
     pub(crate) fn process(&mut self, voice: &[f32], carrier: [&[f32]; 2], out: [&mut [f32]; 2]) {
-        let (attack, release, freeze) = (self.attack, self.release, self.freeze);
+        if !self.freeze {
+            self.catching = false;
+        }
+        let catching = self.catching;
+        let (attack, release, freeze) =
+            if catching { (self.attack, 0.0, false) } else { (self.attack, self.release, self.freeze) };
         let live = self.live;
         let [carrier_l, carrier_r] = carrier;
         let [out_l, out_r] = out;
@@ -475,6 +494,13 @@ impl Vocoder {
             };
             *ol = y[0];
             *or = y[1];
+        }
+        if catching {
+            let loudest = self.banks[live].envelope.iter().fold(0.0f32, |a, &e| a.max(e));
+            let voice_peak = voice.iter().fold(0.0f32, |a, &v| a.max(v.abs()));
+            if voice_peak < CAUGHT_DROP * loudest {
+                self.catching = false;
+            }
         }
         if self.fade >= 1.0 {
             // The old bank is silent from here on, until the next change
