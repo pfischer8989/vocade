@@ -138,4 +138,4 @@ The plugin's identity. It is part of the saved-project contract above and change
 - `bundle_id` and crate name `vocade-aura`.
 - Vendor "cListen4" (`aura.toml` vendor id `clisten4`).
 - License GPL-3.0-or-later.
-- Category Effect. As Paul decided: the main stereo input (the voice), a stereo sidechain input (the optional carrier), a note input port (CLAP notes or MIDI, playing the built-in carrier), and stereo out. Phase 1 fixes these, and once Paul approves the Phase 1 parameter table they are part of the contract.
+- Category Effect. As Paul decided: the main stereo input (the voice), a stereo sidechain input (the optional carrier), a note input port (CLAP notes or MIDI, playing the built-in carrier), and stereo out. Phase 1 fixes these, and with the Phase 1 parameter table Paul approved they are part of the contract.
