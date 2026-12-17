@@ -105,7 +105,7 @@ The table Paul approved, as `src/params.rs` declares it and its contract test pi
 | 900 | Dry/Wet | Output | 0 to 100 | 100 | % |
 | 901 | Output Level | Output | −24 to +12 | 0 | dB |
 
-Note names count middle C (MIDI note 60) as C4. The character block (300–399) stays empty until Phase 2 adds formant shift, unvoiced pass-through, freeze, drive and dark tone; unison and glide join the carrier block then. Voice Mode is in the table from Phase 1 so the carrier's note handling has it from the start; the voices themselves come with Phase 2 as planned.
+Note names count middle C (MIDI note 60) as C4. The character block (300–399) stays empty until Phase 2 adds formant shift, unvoiced pass-through, freeze, drive and dark tone; unison and glide join the carrier block then. Voice Mode is in the table from Phase 1, and the Phase 1 carrier plays it: up to 8 notes in Poly, one in Mono or Legato.
 
 ## Roadmap
 
@@ -119,7 +119,7 @@ Done when: CI is green on both platforms and clap-validator passes.
 ### Phase 1: DSP core, I/O and parameters
 
 - The I/O layout: main stereo input (the voice), a stereo sidechain input (the optional carrier), a note input port (CLAP notes or MIDI), stereo out.
-- The filter-bank vocoder with selectable band count, the envelope followers, and a first built-in carrier (saw, pulse and noise blend, sub, robot mode) playing from MIDI.
+- The filter-bank vocoder with selectable band count, the envelope followers, and a first built-in carrier (saw, pulse and noise blend, sub, robot mode) playing from MIDI, with 8-voice polyphony and mono/legato.
 - Carrier select (built-in or sidechain; the sidechain replaces the built-in carrier, never blends with it), dry/wet and output level.
 - The parameter table, with the parameter-ID contract test.
 - Tests: band selectivity, silence in gives silence out, click-free notes and band-count changes, finite and bounded output at every rate and block size, no allocations in `process`, state round-trip, and the CPU budgets in vision.md.
@@ -128,7 +128,7 @@ Done when: the tests above pass in CI, the CPU budgets hold, and Paul has played
 ### Phase 2: character and the full carrier
 
 - Formant shift, unvoiced pass-through, freeze, drive and dark tone.
-- Carrier unison, glide, polyphony and mono/legato.
+- Carrier unison and glide (polyphony and mono/legato came with the Phase 1 carrier).
 Done when: each stage has tests (freeze holds steady, formant shift moves energy by the set amount, the unvoiced path opens on noise and stays shut on vowels, drive stays bounded), the CPU budgets still hold, and Paul approves the character by ear.
 
 ### Phase 3: faceplate and factory presets

@@ -10,7 +10,7 @@ It is a personal instrument. Its sound is Paul's call.
 
 The work is carried out as small PRs, in the phases of [docs/vocade-plan.md](docs/vocade-plan.md).
 
-**Today:** Phase 1 is under way. The plugin has its I/O layout (the voice on the main stereo input, an optional carrier on a stereo sidechain input, a note input, stereo out), its parameter table (approved by Paul and pinned by the parameter-ID contract test) and the filter-bank vocoder engine: the voice, summed to mono, drives 8 to 32 bands with envelope followers, the carrier is the sidechain input when Carrier is Sidechain, and Dry/Wet and Output Level are in place. The built-in carrier synth is not built yet, so with Carrier on Built-in (the default) the vocoder's wet signal is silent until the next Phase 1 pull request. CI builds it, runs clippy and the tests, times it in a release build, validates the built `.clap` on Linux and on both slices of a universal macOS bundle, and renders the editor window, which is a plain placeholder until the faceplate pull request.
+**Today:** Phase 1 is under way. The plugin has its I/O layout (the voice on the main stereo input, an optional carrier on a stereo sidechain input, a note input, stereo out), its parameter table (approved by Paul and pinned by the parameter-ID contract test) and the filter-bank vocoder engine: the voice, summed to mono, drives 8 to 32 bands with envelope followers, and Dry/Wet and Output Level are in place. The carrier is the built-in carrier synth (the default) or, when Carrier is Sidechain, the sidechain input. The built-in carrier blends a band-limited saw, pulse and noise with a sine or square sub an octave down, plays up to 8 notes from the note input (Poly, Mono or Legato), and in robot mode holds Robot Pitch while no note is held. CI builds it, runs clippy and the tests, times it in a release build, validates the built `.clap` on Linux and on both slices of a universal macOS bundle, and renders the editor window, which is a plain placeholder until the faceplate pull request.
 
 ## Inputs and outputs (Paul's decision)
 
@@ -83,7 +83,7 @@ These are proposals for Paul to accept with the plan. Phase 1 states the measure
 ## In scope (now)
 
 - The Phase 0 scaffold: these docs, the plan, the crate and build setup, CI, a pass-through plugin, and tests.
-- Phase 1, under way: the I/O layout, the parameter table and its contract test, and the filter-bank vocoder engine with the sidechain carrier, Dry/Wet and Output Level. The built-in carrier comes next.
+- Phase 1, under way: the I/O layout, the parameter table and its contract test, the filter-bank vocoder engine with the sidechain carrier, Dry/Wet and Output Level, and the built-in carrier (saw, pulse and noise blend, sub, robot mode, and notes in Poly, Mono or Legato).
 
 The roadmap is in `docs/vocade-plan.md`: Phase 1 DSP core, I/O and parameters; Phase 2 character and the built-in carrier's full voice; Phase 3 the faceplate (held for Paul's sign-off) and factory presets; Phase 4 polish. Each later phase gets its own brief.
 
