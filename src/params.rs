@@ -1,13 +1,14 @@
 //! Vocade's host parameters: the Phase 1 table Paul approved, and the
-//! Phase 2 character section (formant shift, unvoiced pass-through, freeze,
-//! drive and dark tone).
+//! Phase 2 carrier controls (Unison, Detune, Spread and Glide) and character
+//! section (formant shift, unvoiced pass-through, freeze, drive and dark
+//! tone).
 //!
 //! The IDs, names, ranges, defaults, units and the order of every choice
 //! list are a contract with saved projects and automation (vision.md,
 //! "Saved projects keep working"). The contract test at the bottom of this
 //! file pins each of them; change one only with Paul's yes, and never reuse
-//! a retired ID. Every character parameter's default leaves the sound as it
-//! was before the character section.
+//! a retired ID. Every Phase 2 parameter's default leaves the sound as it
+//! was before it: one copy of each note, no glide, the character at rest.
 //!
 //! IDs are grouped in blocks of 100 so each section has room to grow:
 //!
@@ -152,6 +153,29 @@ pub struct VocadeParams {
     #[param(id = 209, name = "Voice Mode", group = "Carrier", default = 0)]
     pub voice_mode: EnumParam<VoiceMode>,
 
+    /// How many detuned copies of each note the built-in carrier plays, 1
+    /// to 7, spread across the stereo field at the same loudness. 1 is a
+    /// single copy in the centre.
+    #[param(id = 210, name = "Unison", group = "Carrier", range = "discrete(1, 7)", default = 1)]
+    pub unison: IntParam,
+
+    /// How far apart the unison copies are tuned: at 100 % the outermost
+    /// copies sit 50 cents either side of the note. No effect at Unison 1.
+    #[param(id = 211, name = "Detune", group = "Carrier", range = "linear(0, 100)", default = 25.0, unit = "%")]
+    pub detune: FloatParam,
+
+    /// How wide the unison copies are spread across the stereo field: at
+    /// 100 % the outermost copies are hard left and hard right, at 0 % every
+    /// copy is in the centre. No effect at Unison 1.
+    #[param(id = 212, name = "Spread", group = "Carrier", range = "linear(0, 100)", default = 100.0, unit = "%")]
+    pub spread: FloatParam,
+
+    /// How long a new note takes to slide from the pitch before it, in
+    /// milliseconds: in Mono from the last note played, in Legato while
+    /// notes overlap. Poly notes start on their pitch. 0 is off.
+    #[param(id = 213, name = "Glide", group = "Carrier", range = "skewed(0, 1000, 0.5)", default = 0.0, unit = "ms")]
+    pub glide: FloatParam,
+
     // --- Character (300–399) -------------------------------------------------
     /// Formant shift, in semitones: moves the voice's band levels up the
     /// carrier's bands (a smaller throat) or down them (a larger one). 0
@@ -273,6 +297,7 @@ mod tests {
     enum Range {
         Linear(f64, f64),
         Log(f64, f64),
+        Skewed(f64, f64, f64),
         Discrete(i64, i64),
         Choice(&'static [&'static str]),
         Toggle,
@@ -290,8 +315,8 @@ mod tests {
     }
 
     /// The parameter table, in declaration order: the Phase 1 table and the
-    /// Phase 2 character section. This is the saved-project contract: a
-    /// change here needs Paul's yes.
+    /// Phase 2 carrier controls and character section. This is the
+    /// saved-project contract: a change here needs Paul's yes.
     fn pinned_table() -> Vec<Pinned> {
         use aura::prelude::{ParamUnit as U, ParamValueKind as K};
         let row = |id, name, group, range, default, unit, kind| Pinned { id, name, group, range, default, unit, kind };
@@ -309,6 +334,10 @@ mod tests {
             row(207, "Robot Mode", "Carrier", Range::Toggle, 1.0, U::None, K::Bool),
             row(208, "Robot Pitch", "Carrier", Range::Discrete(24, 72), 36.0, U::None, K::Int),
             row(209, "Voice Mode", "Carrier", Range::Choice(&["Poly", "Mono", "Legato"]), 0.0, U::None, K::Enum),
+            row(210, "Unison", "Carrier", Range::Discrete(1, 7), 1.0, U::None, K::Int),
+            row(211, "Detune", "Carrier", Range::Linear(0.0, 100.0), 25.0, U::Percent, K::Float),
+            row(212, "Spread", "Carrier", Range::Linear(0.0, 100.0), 100.0, U::Percent, K::Float),
+            row(213, "Glide", "Carrier", Range::Skewed(0.0, 1000.0, 0.5), 0.0, U::Milliseconds, K::Float),
             row(300, "Formant", "Character", Range::Linear(-12.0, 12.0), 0.0, U::Semitones, K::Float),
             row(301, "Unvoiced", "Character", Range::Linear(0.0, 100.0), 0.0, U::Percent, K::Float),
             row(302, "Freeze", "Character", Range::Toggle, 0.0, U::None, K::Bool),
@@ -342,6 +371,7 @@ mod tests {
             (ParamValueKind::Bool, ParamRange::Discrete { min: 0, max: 1 }) => Range::Toggle,
             (_, ParamRange::Linear { min, max }) => Range::Linear(min, max),
             (_, ParamRange::Logarithmic { min, max }) => Range::Log(min, max),
+            (_, ParamRange::Skewed { min, max, factor }) => Range::Skewed(min, max, factor),
             (_, ParamRange::Discrete { min, max }) => Range::Discrete(min, max),
             (kind, range) => panic!("{}: unexpected {kind:?} range {range:?}", info.name),
         }
@@ -407,6 +437,10 @@ mod tests {
         assert_eq!(p.robot_pitch.value(), 36);
         assert_eq!(note_name(p.robot_pitch.value_f64()), "C2");
         assert_eq!(p.voice_mode.value(), VoiceMode::Poly);
+        assert_eq!(p.unison.value(), 1);
+        assert_eq!(p.detune.raw_target(), 25.0);
+        assert_eq!(p.spread.raw_target(), 100.0);
+        assert_eq!(p.glide.raw_target(), 0.0);
         assert_eq!(p.formant.raw_target(), 0.0);
         assert_eq!(p.unvoiced.raw_target(), 0.0);
         assert!(!p.freeze.value());
@@ -500,13 +534,14 @@ mod tests {
         }
     }
 
-    /// A project saved before the character section (its state holds only
-    /// the Phase 1 parameters) loads with every Phase 1 value it saved and
-    /// every character parameter at its default, which leaves the sound as
-    /// it was.
+    /// A project saved before Phase 2 (its state holds only the Phase 1
+    /// parameters) loads with every value it saved, and with Unison,
+    /// Detune, Spread, Glide and every character parameter at its default:
+    /// one copy of each note, no glide and the character at rest, the sound
+    /// it was saved with.
     #[test]
     #[allow(clippy::float_cmp)]
-    fn a_phase_1_project_loads_with_the_character_section_at_rest() {
+    fn a_phase_1_project_loads_with_the_phase_2_controls_at_rest() {
         let saved: [(u32, f64); 15] = [
             (100, 4.0),
             (101, 12.0),
@@ -536,8 +571,10 @@ mod tests {
             let loaded = fresh.get_plain(id).expect("parameter exists");
             assert!((loaded - value).abs() < 1e-9, "parameter {id}: saved {value}, loaded {loaded}");
         }
-        for info in fresh.param_infos().iter().filter(|i| (300..400).contains(&i.id)) {
+        for info in fresh.param_infos().iter().filter(|i| (210..=213).contains(&i.id) || (300..400).contains(&i.id)) {
             assert_eq!(fresh.get_plain(info.id), Some(info.default_plain), "{} is not at its default", info.name);
         }
+        assert_eq!(fresh.unison.value(), 1);
+        assert_eq!(fresh.glide.raw_target(), 0.0);
     }
 }

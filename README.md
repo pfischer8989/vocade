@@ -20,11 +20,14 @@ carrier is the built-in synth or, with Carrier set to Sidechain, another
 track. The built-in carrier blends a band-limited saw, pulse and noise with a
 sub an octave down, plays up to eight notes from the note input (Poly, Mono
 or Legato), and in robot mode holds Robot Pitch (C2 by default) while no note
-is held, so the voice speaks with no MIDI at all. The character section adds
+is held, so the voice speaks with no MIDI at all. Unison plays 1 to 7 detuned
+copies of every note, spread across the stereo field at the same loudness,
+and Glide slides between notes in Mono and Legato. The character section adds
 Formant, Unvoiced (the voice's own consonants mixed back in), Freeze, Drive,
-Dark Tone and Low Emphasis; at their defaults they leave the sound as it
-was. The editor window is a placeholder until the faceplate pull request,
-which waits for Paul's visual sign-off.
+Dark Tone and Low Emphasis. At their defaults the unison, glide and
+character controls leave the sound as it was. The editor window is a
+placeholder until the faceplate pull request, which waits for Paul's visual
+sign-off.
 
 ## Building
 
