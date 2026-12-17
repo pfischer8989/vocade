@@ -29,8 +29,8 @@ export global Plate {
 
     // Where parameter `id` lives in norm and text: 16 slots for each of the
     // four sections (vocoder 100-199, carrier 200-299, character 300-399,
-    // output 900-999), then the ID's last two digits. src/editor.rs works it
-    // out the same way (editor::slot).
+    // output 900-999), then the ID's last two digits. src/editor.rs asks
+    // this for each parameter's slot when it builds the faceplate.
     public pure function slot(id: int) -> int {
         return (id >= 900 ? 48 : (floor(id / 100) - 1) * 16) + mod(id, 100);
     }

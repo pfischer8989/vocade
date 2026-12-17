@@ -20,6 +20,8 @@ pub struct Meters {
     bands: [AtomicU32; MAX_BANDS],
     /// The output's peak in each channel since the faceplate last read it.
     peaks: [AtomicU32; 2],
+    /// How many times the band levels were published, wrapping.
+    publishes: AtomicU32,
 }
 
 impl Default for Meters {
@@ -28,6 +30,7 @@ impl Default for Meters {
             band_count: AtomicU32::new(0),
             bands: std::array::from_fn(|_| AtomicU32::new(0)),
             peaks: std::array::from_fn(|_| AtomicU32::new(0)),
+            publishes: AtomicU32::new(0),
         }
     }
 }
@@ -42,6 +45,7 @@ impl Meters {
         // `count` is at most 32.
         #[allow(clippy::cast_possible_truncation)]
         self.band_count.store(count as u32, Ordering::Relaxed);
+        self.publishes.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Raises the held output peaks to `left` and `right` where they are
@@ -52,6 +56,13 @@ impl Meters {
         // the values, so the largest bits are the largest level.
         self.peaks[0].fetch_max(level_bits(left), Ordering::Relaxed);
         self.peaks[1].fetch_max(level_bits(right), Ordering::Relaxed);
+    }
+
+    /// How many times the band levels were published, wrapping: when it has
+    /// not changed, nothing has run since.
+    #[must_use]
+    pub fn publishes(&self) -> u32 {
+        self.publishes.load(Ordering::Relaxed)
     }
 
     /// How many bands the vocoder is playing: 0 before it has run.
@@ -89,9 +100,11 @@ mod tests {
     fn bands_are_published_with_their_count() {
         let meters = Meters::default();
         assert_eq!(meters.band_count(), 0);
+        assert_eq!(meters.publishes(), 0);
         let levels: Vec<f32> = (0..12).map(|b| 0.01 * b as f32).collect();
         meters.publish_bands(&levels);
         assert_eq!(meters.band_count(), 12);
+        assert_eq!(meters.publishes(), 1);
         for (b, &level) in levels.iter().enumerate() {
             assert_eq!(meters.band_level(b), level);
         }

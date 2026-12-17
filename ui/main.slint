@@ -17,6 +17,8 @@ import "JetBrainsMono-Regular.ttf";
 import { Plate, Look } from "plate.slint";
 import { BandMeter, Choice, Knob, Led, LevelMeter, Panel, Toggle } from "controls.slint";
 
+export { Plate }
+
 export component AppWindow inherits Window {
     in-out property norm <=> Plate.norm;
     in-out property text <=> Plate.text;

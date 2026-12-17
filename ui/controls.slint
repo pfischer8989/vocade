@@ -25,7 +25,6 @@ export component Led inherits Rectangle {
 // A section of the faceplate: a dark panel with its title and an LED.
 export component Panel inherits Rectangle {
     in property <string> title;
-    in property <bool> lit: true;
 
     background: Look.panel;
     border-radius: 6px;
@@ -35,7 +34,7 @@ export component Panel inherits Rectangle {
     Led {
         x: 12px;
         y: 12px;
-        on: root.lit;
+        on: true;
     }
 
     Text {
@@ -123,7 +122,7 @@ export component Knob inherits Rectangle {
         width: root.dial;
         height: root.dial;
         border-radius: root.dial / 2;
-        background: @linear-gradient(180deg, #232b28 0%, #0c0f0e 100%);
+        background: @linear-gradient(180deg, Look.knob-top 0%, Look.knob-bottom 100%);
         border-width: 1px;
         border-color: touch.has-hover || touch.pressed ? Look.emerald-deep : Look.knob-edge;
         drop-shadow-blur: 6px;

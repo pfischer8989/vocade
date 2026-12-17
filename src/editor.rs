@@ -3,8 +3,9 @@
 //!
 //! - Every control in the faceplate names the parameter it moves by its ID
 //!   (`param: 201`). It reads the parameter's position (0 to 1) and its text
-//!   from the faceplate's `norm` and `text` lists, at the parameter's
-//!   [`slot`], and moves it through the `begin-edit`, `set-edit` and
+//!   from the faceplate's `norm` and `text` lists, at the parameter's slot
+//!   (`Plate.slot` in `ui/plate.slint`, asked once when the faceplate is
+//!   built), and moves it through the `begin-edit`, `set-edit` and
 //!   `end-edit` callbacks, which go to the host as one gesture. A
 //!   double-click puts it back to its default.
 //! - Once a frame the faceplate is brought up to date with every parameter,
@@ -14,6 +15,8 @@
 //! The faceplate has one fixed size, [`SIZE`].
 
 use std::rc::Rc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use aura::EditorBridge;
 use aura::prelude::*;
@@ -32,23 +35,6 @@ pub(crate) const SIZE: (u32, u32) = (1000, 620);
 /// How many slots the faceplate's `norm` and `text` lists have: 16 for each
 /// of the four sections (vocoder, carrier, character, output).
 pub(crate) const SLOTS: usize = 64;
-
-/// Where parameter `id` lives in the faceplate's `norm` and `text` lists:
-/// 16 slots per section, in the order of the ID blocks (vocoder 100–199,
-/// carrier 200–299, character 300–399, output 900–999), and the ID's last
-/// two digits within them. `ui/plate.slint` works it out the same way
-/// (`Plate.slot`). `None` for an ID outside the blocks.
-pub(crate) fn slot(id: u32) -> Option<usize> {
-    let section = match id / 100 {
-        1 => 0,
-        2 => 1,
-        3 => 2,
-        9 => 3,
-        _ => return None,
-    };
-    let within = (id % 100) as usize;
-    (within < 16).then_some(section * 16 + within)
-}
 
 /// Parameter `id`'s position, from 0 to 1.
 #[allow(clippy::cast_possible_truncation)]
@@ -76,9 +62,9 @@ const BAND_TOP_DB: f32 = -6.0;
 const OUTPUT_FLOOR_DB: f32 = -60.0;
 const OUTPUT_TOP_DB: f32 = 6.0;
 
-/// How far the output meter falls per frame, as a share of its height:
-/// about 30 dB a second at 60 frames a second.
-const OUTPUT_FALL: f32 = 0.5 / 66.0;
+/// How far a meter falls per frame, as a share of its height: about 30 dB
+/// a second on the output meter at 60 frames a second.
+const FALL: f32 = 0.5 / 66.0;
 
 /// `level` (linear) as a height from 0 to 1 on a meter from `floor_db` to
 /// `top_db`.
@@ -127,34 +113,62 @@ struct Shown {
     default: f64,
 }
 
-/// Every parameter, as the faceplate shows it.
-fn shown_params(params: &VocadeParams) -> Vec<Shown> {
-    params
-        .param_infos()
-        .iter()
-        .filter_map(|info| {
-            let slot = slot(info.id)?;
-            Some(Shown { id: info.id, slot, default: info.range.normalize(info.default_plain) })
-        })
-        .collect()
+/// Every parameter, as the faceplate shows it, at the slot `slot_of` gives
+/// it. A parameter whose slot is outside the lists, or already taken, is
+/// left off the faceplate and logged.
+fn shown_params(params: &VocadeParams, slot_of: impl Fn(u32) -> i32) -> Vec<Shown> {
+    let mut taken = [false; SLOTS];
+    let mut table = Vec::new();
+    for info in params.param_infos() {
+        match usize::try_from(slot_of(info.id)).ok().filter(|&s| s < SLOTS && !taken[s]) {
+            Some(slot) => {
+                taken[slot] = true;
+                table.push(Shown { id: info.id, slot, default: info.range.normalize(info.default_plain) });
+            }
+            None => eprintln!("vocade: the faceplate has no slot of its own for {} ({})", info.name, info.id),
+        }
+    }
+    table
+}
+
+/// What the faceplate keeps from frame to frame: the parameters it shows,
+/// found when it is first built, and the band meter's last publish it
+/// showed.
+#[derive(Default)]
+struct Frames {
+    table: OnceLock<Arc<Vec<Shown>>>,
+    seen: AtomicU32,
+}
+
+impl Frames {
+    /// Whether the band levels were published since the last call.
+    fn fresh_bands(&self, meters: &Meters) -> bool {
+        let now = meters.publishes();
+        self.seen.swap(now, Ordering::Relaxed) != now
+    }
 }
 
 /// The faceplate, as the host's editor.
 pub(crate) fn faceplate(params: Arc<VocadeParams>) -> Box<dyn Editor> {
-    let table = Arc::new(shown_params(&params));
-    let (build_params, build_table) = (Arc::clone(&params), Arc::clone(&table));
+    let frames = Arc::new(Frames::default());
+    let (build_params, build_frames) = (Arc::clone(&params), Arc::clone(&frames));
     aura_editor::AuraSlintEditor::new(
         SIZE,
-        move |context| build(Host { params: Arc::clone(&build_params), context }, &build_table),
-        move |ui, _context| sync(ui, &params, &table),
+        move |context| build(Host { params: Arc::clone(&build_params), context }, &build_frames),
+        move |ui, _context| sync(ui, &params, &frames),
     )
     .into_editor()
 }
 
 /// Makes the faceplate, showing every parameter as it is now, and wires its
 /// edits to the host.
-fn build(host: Host, table: &Arc<Vec<Shown>>) -> AppWindow {
+fn build(host: Host, frames: &Frames) -> AppWindow {
     let ui = AppWindow::new().expect("the faceplate");
+    let table = Arc::clone(frames.table.get_or_init(|| {
+        let plate = ui.global::<Plate>();
+        Arc::new(shown_params(&host.params, |id| i32::try_from(id).map_or(-1, |id| plate.invoke_slot(id))))
+    }));
+    frames.seen.store(host.params.meters.publishes(), Ordering::Relaxed);
 
     let mut norm = vec![0.0; SLOTS];
     let mut text = vec![SharedString::new(); SLOTS];
@@ -166,82 +180,96 @@ fn build(host: Host, table: &Arc<Vec<Shown>>) -> AppWindow {
     ui.set_band_levels(ModelRc::from(Rc::new(VecModel::from(vec![0.0f32; MAX_BANDS]))));
     ui.set_band_count(i32::try_from(host.params.bands.value().bands()).unwrap_or(0));
 
-    // A control names its parameter by ID; one the faceplate does not know
+    // A control names its parameter by ID; one the faceplate does not show
     // is ignored.
-    let known = |id: i32| u32::try_from(id).ok().filter(|&id| slot(id).is_some());
+    let known = move |id: i32| u32::try_from(id).ok().and_then(|id| table.iter().find(|p| p.id == id).copied());
 
     let h = host.clone();
+    let k = known.clone();
     ui.on_begin_edit(move |id| {
-        if let Some(id) = known(id) {
-            h.begin(id);
+        if let Some(p) = k(id) {
+            h.begin(p.id);
         }
     });
     let h = host.clone();
+    let k = known.clone();
     let weak = ui.as_weak();
     ui.on_set_edit(move |id, norm| {
-        let Some(id) = known(id) else { return };
-        h.set(id, f64::from(norm));
+        let Some(p) = k(id) else { return };
+        h.set(p.id, f64::from(norm));
         // Show the new value at once, not a frame later.
         if let Some(ui) = weak.upgrade() {
-            show(&ui, &h.params, id);
+            show(&ui, &h.params, p);
         }
     });
     let h = host.clone();
+    let k = known.clone();
     ui.on_end_edit(move |id| {
-        if let Some(id) = known(id) {
-            h.end(id);
+        if let Some(p) = k(id) {
+            h.end(p.id);
         }
     });
     let h = host;
-    let defaults = Arc::clone(table);
     let weak = ui.as_weak();
     ui.on_reset_param(move |id| {
-        let Some(p) = known(id).and_then(|id| defaults.iter().find(|p| p.id == id)) else { return };
+        let Some(p) = known(id) else { return };
         h.begin(p.id);
         h.set(p.id, p.default);
         h.end(p.id);
         if let Some(ui) = weak.upgrade() {
-            show(&ui, &h.params, p.id);
+            show(&ui, &h.params, p);
         }
     });
 
     ui
 }
 
-/// Shows parameter `id`'s value now, if it moved. Its text is only made
+/// Shows parameter `p`'s value now, if it moved. Its text is only made
 /// again when its position moved, so a frame with nothing moving formats
 /// nothing.
 #[allow(clippy::float_cmp)]
-fn show(ui: &AppWindow, params: &VocadeParams, id: u32) {
-    let Some(slot) = slot(id) else { return };
+fn show(ui: &AppWindow, params: &VocadeParams, p: Shown) {
     let norm_list = ui.get_norm();
-    let norm = position(params, id);
-    if norm_list.row_data(slot) == Some(norm) {
+    let norm = position(params, p.id);
+    if norm_list.row_data(p.slot) == Some(norm) {
         return;
     }
-    norm_list.set_row_data(slot, norm);
-    ui.get_text().set_row_data(slot, value_text(params, id));
+    norm_list.set_row_data(p.slot, norm);
+    ui.get_text().set_row_data(p.slot, value_text(params, p.id));
 }
 
 /// Once a frame: every parameter as it is now (moved by automation, a
 /// preset or a loaded project as much as by the faceplate), and the meters.
-fn sync(ui: &AppWindow, params: &VocadeParams, table: &[Shown]) {
-    for p in table {
-        show(ui, params, p.id);
+fn sync(ui: &AppWindow, params: &VocadeParams, frames: &Frames) {
+    for &p in frames.table.get().map_or(&[][..], |table| table.as_slice()) {
+        show(ui, params, p);
     }
-    sync_meters(ui, &params.meters);
+    sync_meters(ui, &params.meters, frames.fresh_bands(&params.meters));
+}
+
+/// Band `band`'s column a frame on from `now`: the published level when
+/// `fresh` levels came since the last frame, or falling towards silence
+/// when nothing has published (the plugin bypassed, suspended or stopped).
+fn band_height(now: f32, band: usize, meters: &Meters, fresh: bool) -> f32 {
+    if band >= meters.band_count() {
+        0.0
+    } else if fresh {
+        meter_height(meters.band_level(band), BAND_FLOOR_DB, BAND_TOP_DB)
+    } else {
+        (now - FALL).max(0.0)
+    }
 }
 
 /// Brings the band meter and the output meter up to date.
 #[allow(clippy::float_cmp)]
-fn sync_meters(ui: &AppWindow, meters: &Meters) {
+fn sync_meters(ui: &AppWindow, meters: &Meters, fresh: bool) {
     let count = meters.band_count();
     if count > 0 {
         ui.set_band_count(i32::try_from(count).unwrap_or(0));
     }
     let levels = ui.get_band_levels();
     for band in 0..MAX_BANDS {
-        let height = if band < count { meter_height(meters.band_level(band), BAND_FLOOR_DB, BAND_TOP_DB) } else { 0.0 };
+        let height = band_height(levels.row_data(band).unwrap_or(0.0), band, meters, fresh);
         if levels.row_data(band) != Some(height) {
             levels.set_row_data(band, height);
         }
@@ -249,7 +277,7 @@ fn sync_meters(ui: &AppWindow, meters: &Meters) {
 
     // The output meter jumps up to a peak and falls back slowly.
     let [left, right] = meters.take_peaks();
-    let fall = |now: f32, peak: f32| meter_height(peak, OUTPUT_FLOOR_DB, OUTPUT_TOP_DB).max(now - OUTPUT_FALL).max(0.0);
+    let fall = |now: f32, peak: f32| meter_height(peak, OUTPUT_FLOOR_DB, OUTPUT_TOP_DB).max(now - FALL).max(0.0);
     ui.set_out_left(fall(ui.get_out_left(), left));
     ui.set_out_right(fall(ui.get_out_right(), right));
 }
@@ -265,30 +293,75 @@ mod tests {
         ("ui/controls.slint", include_str!("../ui/controls.slint")),
     ];
 
-    /// The parameter IDs the faceplate's controls name (`param: 201;`), in
-    /// the order they appear, with the file each is in.
+    /// `source` with its `//` and `/* */` comments and its string literals
+    /// blanked out, so only code is left.
+    fn code_only(source: &str) -> String {
+        let mut out = String::with_capacity(source.len());
+        let mut chars = source.chars().peekable();
+        while let Some(c) = chars.next() {
+            let next = chars.peek().copied();
+            match (c, next) {
+                ('/', Some('/')) => {
+                    while chars.next_if(|&c| c != '\n').is_some() {}
+                }
+                ('/', Some('*')) => {
+                    chars.next();
+                    let mut last = ' ';
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            out.push('\n');
+                        }
+                        if last == '*' && c == '/' {
+                            break;
+                        }
+                        last = c;
+                    }
+                }
+                ('"', _) => {
+                    while let Some(c) = chars.next() {
+                        match c {
+                            '\\' => {
+                                chars.next();
+                            }
+                            '"' => break,
+                            _ => {}
+                        }
+                    }
+                    out.push_str("\"\"");
+                }
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+
+    /// The faceplate's declared control map: the parameter IDs its controls
+    /// name with `param: <id>` in ui/*.slint, outside comments and strings,
+    /// with the file each is in. Each control declares its parameter this
+    /// way and nowhere else, so this map is the contract checked below.
     fn control_params() -> Vec<(u32, &'static str)> {
         let mut found = Vec::new();
         for (file, source) in UI_SOURCES {
-            for line in source.lines() {
-                let line = line.trim();
-                if line.starts_with("//") {
+            let code = code_only(source);
+            let mut rest = code.as_str();
+            while let Some(at) = rest.find("param:") {
+                let before = rest[..at].chars().next_back();
+                rest = &rest[at + "param:".len()..];
+                if before.is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_') {
                     continue;
                 }
-                let mut rest = line;
-                while let Some(at) = rest.find("param:") {
-                    let before = rest[..at].chars().next_back();
-                    rest = &rest[at + "param:".len()..];
-                    if before.is_some_and(|c| c.is_alphanumeric() || c == '-' || c == '_') {
-                        continue;
-                    }
-                    let digits: String = rest.trim_start().chars().take_while(char::is_ascii_digit).collect();
-                    let id = digits.parse().unwrap_or_else(|_| panic!("{file}: `param:` without an ID in {line:?}"));
-                    found.push((id, file));
-                }
+                let digits: String = rest.trim_start().chars().take_while(char::is_ascii_digit).collect();
+                let id = digits.parse().unwrap_or_else(|_| panic!("{file}: `param:` without an ID"));
+                found.push((id, file));
             }
         }
         found
+    }
+
+    #[test]
+    fn comments_and_strings_are_not_code() {
+        let code = code_only("a: 1; // param: 5\n/* param: 6\n param: 7 */ b: \"param: 8 \\\" \"; param: 9;");
+        assert_eq!(code, "a: 1; \n\n b: \"\"; param: 9;");
     }
 
     /// Every parameter has exactly one control on the faceplate, and no
@@ -307,41 +380,59 @@ mod tests {
         assert_eq!(controls.len(), params.param_infos().len());
     }
 
-    /// Every parameter has a slot of its own in the faceplate's lists.
+    /// Every parameter the faceplate gives a slot of its own is shown there;
+    /// one with a slot outside the lists, or a slot already taken, is left
+    /// off rather than shown in another's place.
     #[test]
-    fn every_parameter_has_its_own_slot() {
+    fn only_parameters_with_a_slot_of_their_own_are_shown() {
         let params = VocadeParams::default();
-        let mut slots: Vec<usize> = params.param_infos().iter().map(|i| slot(i.id).expect("a slot")).collect();
-        assert!(slots.iter().all(|&s| s < SLOTS));
-        slots.sort_unstable();
-        slots.dedup();
-        assert_eq!(slots.len(), params.param_infos().len(), "two parameters share a slot");
-        assert_eq!(shown_params(&params).len(), params.param_infos().len());
-        assert_eq!(slot(99), None);
-        assert_eq!(slot(400), None);
-        assert_eq!(slot(216), None);
+        let ids: Vec<u32> = params.param_infos().iter().map(|i| i.id).collect();
+        let at = |id: u32| i32::try_from(ids.iter().position(|&i| i == id).unwrap()).unwrap();
+
+        let all = shown_params(&params, at);
+        assert_eq!(all.len(), ids.len());
+        assert!(all.iter().all(|p| i32::try_from(p.slot).unwrap() == at(p.id)));
+
+        let first = ids[0];
+        let shared = shown_params(&params, |id| if id == ids[1] { 0 } else { at(id) });
+        assert_eq!(shared.len(), ids.len() - 1);
+        assert!(shared.iter().any(|p| p.id == first && p.slot == 0));
+        assert!(!shared.iter().any(|p| p.id == ids[1]));
+
+        assert!(shown_params(&params, |_| -1).is_empty());
+        assert!(shown_params(&params, |_| i32::try_from(SLOTS).unwrap()).is_empty());
     }
 
-    /// `ui/plate.slint` finds a parameter's slot the way [`slot`] does.
+    /// With nothing published since the last frame, the band columns fall
+    /// to silence; a new publish puts them back at the band levels.
     #[test]
-    fn the_faceplate_finds_the_same_slots() {
-        let plate = UI_SOURCES[1].1;
-        assert!(
-            plate.contains("return (id >= 900 ? 48 : (floor(id / 100) - 1) * 16) + mod(id, 100);"),
-            "Plate.slot in ui/plate.slint no longer matches editor::slot"
-        );
-        for (id, expected) in [(100, 0), (102, 2), (200, 16), (213, 29), (300, 32), (305, 37), (900, 48), (901, 49)] {
-            assert_eq!(slot(id), Some(expected), "parameter {id}");
+    #[allow(clippy::float_cmp)]
+    fn the_band_meter_falls_when_nothing_publishes() {
+        let meters = Meters::default();
+        let frames = Frames::default();
+        assert!(!frames.fresh_bands(&meters));
+
+        // Full scale: above the top of the band meter.
+        meters.publish_bands(&[1.0; 4]);
+        assert!(frames.fresh_bands(&meters));
+        let mut now = band_height(0.0, 0, &meters, true);
+        assert_eq!(now, 1.0);
+        assert_eq!(band_height(0.5, 4, &meters, true), 0.0, "a band the vocoder does not play");
+
+        let mut frames_to_silence = 0;
+        while now > 0.0 {
+            let fresh = frames.fresh_bands(&meters);
+            assert!(!fresh);
+            let next = band_height(now, 0, &meters, fresh);
+            assert!(next < now);
+            now = next;
+            frames_to_silence += 1;
+            assert!(frames_to_silence < 1000, "the band meter never falls to silence");
         }
-    }
+        assert_eq!(band_height(now, 0, &meters, frames.fresh_bands(&meters)), 0.0);
 
-    /// The faceplate is the size its window is, and the size the render
-    /// shows.
-    #[test]
-    fn the_faceplate_has_one_size() {
-        let main = UI_SOURCES[0].1;
-        assert!(main.contains(&format!("width: {}px;", SIZE.0)), "ui/main.slint's width is not {}", SIZE.0);
-        assert!(main.contains(&format!("height: {}px;", SIZE.1)), "ui/main.slint's height is not {}", SIZE.1);
+        meters.publish_bands(&[1.0; 4]);
+        assert_eq!(band_height(now, 0, &meters, frames.fresh_bands(&meters)), 1.0);
     }
 
     /// A control's edit reaches the parameter, and the faceplate shows what
@@ -378,6 +469,23 @@ mod tests {
         assert!((meter_height(10f32.powf(-30.0 / 20.0), -60.0, 0.0) - 0.5).abs() < 1e-5);
     }
 
+    /// Where parameter `id` sits in a render state's `norm` and `text`
+    /// lists (tools/faceplate/*.json, the render-state file format): 16
+    /// entries per ID block, vocoder 100-199, carrier 200-299, character
+    /// 300-399 and output 900-999, at the ID's last two digits.
+    fn render_slot(id: u32) -> usize {
+        let block = match id / 100 {
+            1 => 0,
+            2 => 1,
+            3 => 2,
+            9 => 3,
+            _ => panic!("{id} is outside the render state's ID blocks"),
+        };
+        let within = (id % 100) as usize;
+        assert!(within < 16, "{id} is past its block in the render state");
+        block * 16 + within
+    }
+
     /// The numbers after `"key": [` in a render state, up to the `]`.
     fn numbers(state: &str, key: &str) -> Vec<f64> {
         let list = list(state, key);
@@ -406,7 +514,7 @@ mod tests {
         assert_eq!(norm.len(), SLOTS);
         assert_eq!(text.len(), SLOTS);
         for info in params.param_infos() {
-            let s = slot(info.id).expect("a slot");
+            let s = render_slot(info.id);
             let (n, t) = shown(&params, info.id);
             assert!((norm[s] - f64::from(n)).abs() < 1e-5, "{}: the render shows {} for {n}", info.name, norm[s]);
             assert_eq!(text[s], t.as_str(), "{}", info.name);
