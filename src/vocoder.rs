@@ -81,8 +81,8 @@ const MAX_FORMANT_SEMITONES: f32 = 12.0;
 const FALLBACK_SAMPLE_RATE: f64 = 48_000.0;
 
 /// The sum of every band's envelope above which Freeze, catching the voice
-/// after a reset, hears a sound: about −40 dB summed. Broadband noise reaches it from about −46 dBFS at 16 bands and
-/// about −49 dBFS at 32.
+/// after a reset, hears a sound: about −40 dB summed. Broadband noise
+/// reaches it from about −46 dBFS at 16 bands and about −49 dBFS at 32.
 const CATCH_LEVEL: f32 = 0.01;
 
 /// How long past the Attack time the summed band level must stay above
