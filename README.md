@@ -11,12 +11,15 @@ plan is [docs/vocade-plan.md](docs/vocade-plan.md).
 
 ## Status
 
-Phase 1 has begun. Vocade has its I/O layout (the voice on the main stereo
-input, an optional carrier on a stereo sidechain input, a note input, stereo
-out) and its parameter table, pinned by a contract test. The vocoder engine
-comes next: until then the main input passes through unchanged and no
-parameter changes the sound. The editor window is a placeholder until the
-faceplate pull request, which waits for Paul's visual sign-off.
+Phase 1 is under way. Vocade has its I/O layout (the voice on the main
+stereo input, an optional carrier on a stereo sidechain input, a note input,
+stereo out), its parameter table, pinned by a contract test, and the
+filter-bank vocoder: the voice, summed to mono, drives 8 to 32 bands that
+shape the carrier, with Dry/Wet and Output Level. For now the carrier must
+come from the sidechain (Carrier set to Sidechain): the built-in carrier synth
+comes in the next pull request, and until then Carrier on Built-in gives a
+silent wet signal. The editor window is a placeholder until the faceplate pull
+request, which waits for Paul's visual sign-off.
 
 ## Building
 

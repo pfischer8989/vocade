@@ -16,6 +16,8 @@ A filter-bank (channel) vocoder with a selectable number of bands. The voice com
 | Polyphony | The built-in carrier plays chords: 8 voices, with a mono/legato option. |
 | Bands | 8, 12, 16, 24 or 32 bands, with 16 as the default. |
 | Robot mode | A fixed pitch, C2 by default. |
+| Voice analysis | The voice (the main stereo input) is summed to mono for analysis, as proposed. A stereo carrier still keeps its image. |
+| Parameter table | Approved: Paul merged the Phase 1 table below, and it is the saved-project contract from then on. |
 | Goal | Dark robotic voices. Character over transparency. |
 | Look | Black and emerald green: a black faceplate with emerald green LEDs and accents. The faceplate PR never auto-merges; it waits for Paul's visual sign-off. |
 | Repo | Public from day one. Plain PR and commit text; no machine names, paths, relay details or other repo names; GitHub-hosted CI with read-only permissions; no tags or releases unless Paul asks. |
@@ -79,11 +81,11 @@ flowchart LR
   MIX --> OUT[Main out]
 ```
 
-## Parameters (Phase 1 proposal)
+## Parameters (Phase 1)
 
-Parameter IDs are grouped in blocks of 100 so each section has room to grow, as the contract requires: vocoder 100–199, carrier 200–299, character 300–399, output 900–999. The exact table (names, ranges, defaults, units and choice order) is fixed by the Phase 1 PR and pinned by a contract test from then on; that PR is an "Escalate to Paul" item and waits for his yes.
+Parameter IDs are grouped in blocks of 100 so each section has room to grow, as the contract requires: vocoder 100–199, carrier 200–299, character 300–399, output 900–999. The exact table (names, ranges, defaults, units and choice order) is pinned by a contract test; changing any of it is an "Escalate to Paul" item.
 
-The proposed table, as `src/params.rs` declares it and its contract test pins it. Every parameter is automatable.
+The table Paul approved, as `src/params.rs` declares it and its contract test pins it. Every parameter is automatable.
 
 | ID | Name | Section | Range | Default | Unit |
 |---|---|---|---|---|---|
@@ -153,8 +155,6 @@ Done when: Paul signs off the faceplate, and the presets load from the host's br
 
 ## Questions still open for Paul
 
-- **Parameter table:** are the names, ranges, defaults and units above right? The table becomes the saved-project contract once approved.
-- **Stereo:** analyse the voice summed to mono (proposed), or keep left and right voices separate?
 - **CPU budgets:** are the proposed budgets in vision.md acceptable?
 - **Faceplate size:** what size should the faceplate be?
 - **Presets:** about six dark robotic factory presets, named by the factory for you to rename later?

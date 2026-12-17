@@ -1,14 +1,15 @@
-//! Test-only support: generated signals, a one-block renderer and a counting
-//! allocator.
+//! Test-only support: generated signals and measures, a rig that drives the
+//! plugin the way a host does, and a counting allocator.
 //!
 //! Compiled only under `cfg(test)`; nothing here reaches the plugin binary.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::f64::consts::TAU;
 
 use aura::prelude::*;
 
-use crate::{Vocade, VocadeParams};
+use crate::{DspState, Vocade, VocadeParams};
 
 // ---------------------------------------------------------------------------
 // Signals
@@ -19,7 +20,6 @@ use crate::{Vocade, VocadeParams};
 /// it apart from another channel's.
 #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 pub(crate) fn test_signal(len: usize, phase: f64) -> Vec<f32> {
-    use std::f64::consts::TAU;
     (0..len)
         .map(|i| {
             let t = i as f64;
@@ -31,30 +31,109 @@ pub(crate) fn test_signal(len: usize, phase: f64) -> Vec<f32> {
         .collect()
 }
 
+/// A sine of `freq` Hz and peak `amplitude`, `len` samples at `sample_rate`.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+pub(crate) fn sine(len: usize, freq: f64, sample_rate: f64, amplitude: f32) -> Vec<f32> {
+    (0..len).map(|i| amplitude * (TAU * freq * i as f64 / sample_rate).sin() as f32).collect()
+}
+
+/// A band-limited buzz on `freq` Hz, `len` samples at `sample_rate`: its
+/// first 24 harmonics (those below 0.45 of the sample rate) at 1/k, like a
+/// saw wave, peaking near 0.55. A carrier with energy across many bands.
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+pub(crate) fn buzz(len: usize, freq: f64, sample_rate: f64) -> Vec<f32> {
+    (0..len)
+        .map(|i| {
+            let t = i as f64 / sample_rate;
+            let s: f64 = (1..=24)
+                .map(f64::from)
+                .take_while(|k| k * freq < 0.45 * sample_rate)
+                .map(|k| (TAU * k * freq * t).sin() / k)
+                .sum();
+            (0.3 * s) as f32
+        })
+        .collect()
+}
+
+/// The largest absolute sample in any channel.
+pub(crate) fn peak(channels: &[Vec<f32>]) -> f32 {
+    channels.iter().flatten().fold(0.0f32, |m, s| m.max(s.abs()))
+}
+
+/// The largest step between neighbouring samples: what a click shows up as.
+pub(crate) fn largest_step(signal: &[f32]) -> f32 {
+    signal.windows(2).fold(0.0f32, |m, w| m.max((w[1] - w[0]).abs()))
+}
+
 // ---------------------------------------------------------------------------
-// Rendering
+// Rig
 // ---------------------------------------------------------------------------
 
-/// Runs `init`, `reset` and one `process` call over the stereo `input`, at
-/// `sample_rate`, with default parameters, and returns the output. The output
-/// starts as NaN, so a sample `process` leaves unwritten is caught.
-pub(crate) fn process_stereo(input: &[Vec<f32>; 2], sample_rate: f64) -> Vec<Vec<f32>> {
-    let len = input[0].len();
-    assert_eq!(input[1].len(), len, "both channels the same length");
-    let params = VocadeParams::default();
-    let mut state = Vocade::init(&params, sample_rate);
-    Vocade::reset(&mut state, &params, &AudioConfig::new(sample_rate, len).with_channels(2, 2));
+/// One plugin instance, driven the way a host drives it: `init` and `reset`
+/// once, then `process` block after block, keeping its state.
+pub(crate) struct Rig {
+    pub(crate) params: VocadeParams,
+    state: DspState,
+    sample_rate: f64,
+}
 
-    let mut out = vec![vec![f32::NAN; len]; 2];
-    {
-        let in_refs: Vec<&[f32]> = input.iter().map(Vec::as_slice).collect();
-        let mut out_refs: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
-        let mut buffer = AudioBuffer::from_slices_checked(&in_refs, &mut out_refs, len);
-        let mut ctx = ProcessContext::new(sample_rate, len);
-        let status = Vocade::process(&mut state, &params, &mut buffer, &mut ctx);
-        assert_eq!(status, ProcessStatus::Continue);
+impl Rig {
+    /// Runs `init` and `reset` at `sample_rate`, for blocks of up to
+    /// `max_block` samples with the sidechain connected, after `setup` has
+    /// set the parameters.
+    pub(crate) fn new(sample_rate: f64, max_block: usize, setup: impl FnOnce(&VocadeParams)) -> Self {
+        let params = VocadeParams::default();
+        setup(&params);
+        let mut state = Vocade::init(&params, sample_rate);
+        let config = AudioConfig::new(sample_rate, max_block).with_channels(2, 2).with_sidechain_channels(2);
+        Vocade::reset(&mut state, &params, &config);
+        Self { params, state, sample_rate }
     }
-    out
+
+    pub(crate) fn state(&self) -> &DspState {
+        &self.state
+    }
+
+    /// Processes the stereo `voice` on the main input and the stereo
+    /// `carrier` on the sidechain, in blocks of `block` samples, and returns
+    /// the stereo output. `carrier` is at least as long as `voice`. The
+    /// output starts as NaN, so a sample `process` leaves unwritten is
+    /// caught.
+    pub(crate) fn run(&mut self, voice: &[Vec<f32>; 2], carrier: &[Vec<f32>; 2], block: usize) -> [Vec<f32>; 2] {
+        self.render(voice, Some(carrier), block)
+    }
+
+    /// As [`Self::run`], with no sidechain in the buffer at all.
+    pub(crate) fn run_without_sidechain(&mut self, voice: &[Vec<f32>; 2], block: usize) -> [Vec<f32>; 2] {
+        self.render(voice, None, block)
+    }
+
+    fn render(&mut self, voice: &[Vec<f32>; 2], carrier: Option<&[Vec<f32>; 2]>, block: usize) -> [Vec<f32>; 2] {
+        let len = voice[0].len();
+        assert_eq!(voice[1].len(), len, "both voice channels the same length");
+        let mut out = [vec![f32::NAN; len], vec![f32::NAN; len]];
+        let mut start = 0;
+        while start < len {
+            let end = (start + block.max(1)).min(len);
+            let n = end - start;
+            let mut ins: Vec<&[f32]> = vec![&voice[0][start..end], &voice[1][start..end]];
+            if let Some(carrier) = carrier {
+                ins.extend([&carrier[0][start..end], &carrier[1][start..end]]);
+            }
+            let [left, right] = &mut out;
+            let mut outs: [&mut [f32]; 2] = [&mut left[start..end], &mut right[start..end]];
+            let mut buffer = if carrier.is_some() {
+                AudioBuffer::from_slices_checked_with_sidechain(&ins, &mut outs, n, 2, 2)
+            } else {
+                AudioBuffer::from_slices_checked(&ins, &mut outs, n)
+            };
+            let mut ctx = ProcessContext::new(self.sample_rate, n);
+            let status = Vocade::process(&mut self.state, &self.params, &mut buffer, &mut ctx);
+            assert_eq!(status, ProcessStatus::Continue);
+            start = end;
+        }
+        out
+    }
 }
 
 // ---------------------------------------------------------------------------
