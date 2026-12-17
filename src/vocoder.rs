@@ -26,10 +26,13 @@
 //!   starts the new bank from the held levels. After a reset (a project
 //!   opened, the host restarting the plugin) there are no levels to hold,
 //!   so Freeze, on at the reset, first catches the voice: the envelope
-//!   followers follow it at the Attack and Release times until the summed
-//!   band level has stayed above silence (−40 dB) for the Attack time plus
-//!   5 ms, and then hold, inside the first sound rather than on its first
-//!   sample. A noise floor below that level never sets the hold.
+//!   followers follow it at the Attack and Release times until the sum of
+//!   every band's envelope has stayed above 0.01 (about −40 dB, summed) for
+//!   the Attack time plus 5 ms, and then hold, inside the first sound
+//!   rather than on its first sample. Broadband noise spreads over every
+//!   band, so a noise floor sets the hold from about −46 dBFS at 16 bands
+//!   and about −49 dBFS at 32; the trigger point moves a little with the
+//!   band count.
 //!
 //! Coefficients are worked out when the bank is configured and when the
 //! Attack or Release time moves, never per sample, and nothing here
@@ -77,8 +80,9 @@ const MAX_FORMANT_SEMITONES: f32 = 12.0;
 /// finite number.
 const FALLBACK_SAMPLE_RATE: f64 = 48_000.0;
 
-/// The summed band level above which Freeze, catching the voice after a
-/// reset, hears a sound: −40 dB.
+/// The sum of every band's envelope above which Freeze, catching the voice
+/// after a reset, hears a sound: about −40 dB summed. Broadband noise reaches it from about −46 dBFS at 16 bands and
+/// about −49 dBFS at 32.
 const CATCH_LEVEL: f32 = 0.01;
 
 /// How long past the Attack time the summed band level must stay above
