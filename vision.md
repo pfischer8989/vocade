@@ -10,7 +10,7 @@ It is a personal instrument. Its sound is Paul's call.
 
 The work is carried out as small PRs, in the phases of [docs/vocade-plan.md](docs/vocade-plan.md).
 
-**Today:** Phase 1 is in place and Phase 2 is under way. The plugin has its I/O layout (the voice on the main stereo input, an optional carrier on a stereo sidechain input, a note input, stereo out), its parameter table (the Phase 1 table approved by Paul and the Phase 2 character section, pinned by the parameter-ID contract test) and the filter-bank vocoder engine: the voice, summed to mono, drives 8 to 32 bands with envelope followers, and Dry/Wet and Output Level are in place. The carrier is the built-in carrier synth (the default) or, when Carrier is Sidechain, the sidechain input. The built-in carrier blends a band-limited saw, pulse and noise with a sine or square sub an octave down, plays up to 8 notes from the note input (Poly, Mono or Legato), and in robot mode holds Robot Pitch while no note is held. The character section shapes the voice: Formant moves the band levels up or down the bands, Freeze holds them, the unvoiced pass-through mixes the voice's own s, t and sh sounds back in, and Drive, Dark Tone and Low Emphasis follow the vocoder; at their defaults they leave the sound exactly as it was. Carrier unison and glide come next. CI builds it, runs clippy and the tests, times it in a release build, validates the built `.clap` on Linux and on both slices of a universal macOS bundle, and renders the editor window, which is a plain placeholder until the faceplate pull request.
+**Today:** Phase 1 is in place and Phase 2 is under way. The plugin has its I/O layout (the voice on the main stereo input, an optional carrier on a stereo sidechain input, a note input, stereo out), its parameter table (the Phase 1 table approved by Paul, the Phase 2 character section and the proposed carrier unison and glide parameters, pinned by the parameter-ID contract test) and the filter-bank vocoder engine: the voice, summed to mono, drives 8 to 32 bands with envelope followers, and Dry/Wet and Output Level are in place. The carrier is the built-in carrier synth (the default) or, when Carrier is Sidechain, the sidechain input. The built-in carrier blends a band-limited saw, pulse and noise with a sine or square sub an octave down, plays up to 8 notes from the note input (Poly, Mono or Legato), and in robot mode holds Robot Pitch while no note is held. Carrier unison plays 1 to 7 detuned copies of every note, spread across the stereo field at the same loudness, and glide slides between notes in Mono and Legato. The character section shapes the voice: Formant moves the band levels up or down the bands, Freeze holds them, the unvoiced pass-through mixes the voice's own s, t and sh sounds back in, and Drive, Dark Tone and Low Emphasis follow the vocoder. At their defaults the unison, glide and character controls leave the sound exactly as it was. CI builds it, runs clippy and the tests, times it in a release build, validates the built `.clap` on Linux and on both slices of a universal macOS bundle, and renders the editor window, which is a plain placeholder until the faceplate pull request.
 
 ## Inputs and outputs (Paul's decision)
 
@@ -64,6 +64,11 @@ Paul also decided:
      - Dark Tone takes the top off; Low Emphasis lifts the lows by its setting.
      - Every character control moves without a click.
      - At their defaults the character controls leave the output bit for bit what it was before the character section.
+   - **Carrier unison and glide** (from Phase 2).
+     - Unison 1 plays exactly what the carrier played before unison, the same on both sides.
+     - Adding unison copies keeps the loudness about the same; Spread gives stereo width, and at Unison 1 the carrier stays in the centre.
+     - Glide lands on the new note's pitch at the set time; Poly, Mono and Legato still lay their notes out as before.
+     - Moving Unison, Detune and Spread never clicks.
    - **The audio thread.**
      - Output is finite and bounded across sample rates (44.1k–192k) and block sizes (1 to 4096 and past it).
      - `process` makes no heap allocations; a counting allocator in the test asserts this.
@@ -85,13 +90,13 @@ CI times each case below at 48 kHz in blocks of 512 in a release build, prints t
 | Heaviest built-in patch: the most bands, eight carrier notes at full unison, every stage on | 25 % | 50 % | Phase 1–2 |
 | Sidechain carrier at the most bands, every stage on | 10 % | 25 % | Phase 1–2 (timed from Phase 1, with the stages built so far) |
 
-These are proposals for Paul to accept with the plan. Phase 1 states the measured figures next to them. The heaviest built-in case is timed from the Phase 2 character section on, with every stage built so far on and one voice per note (unison 1) until carrier unison lands; the sidechain case is timed with every stage on too.
+These are proposals for Paul to accept with the plan. Phase 1 states the measured figures next to them. The heaviest built-in case runs at full unison (seven copies of each of the eight notes) from the Phase 2 carrier pull request on, with every stage built so far on; the sidechain case is timed with every stage on too.
 
 ## In scope (now)
 
 - The Phase 0 scaffold: these docs, the plan, the crate and build setup, CI, a pass-through plugin, and tests.
 - Phase 1: the I/O layout, the parameter table and its contract test, the filter-bank vocoder engine with the sidechain carrier, Dry/Wet and Output Level, and the built-in carrier (saw, pulse and noise blend, sub, robot mode, and notes in Poly, Mono or Legato).
-- Phase 2, under way: the character section (formant shift, unvoiced pass-through, freeze, drive, and dark tone with low emphasis), then carrier unison and glide.
+- Phase 2, under way: the character section (formant shift, unvoiced pass-through, freeze, drive, and dark tone with low emphasis) and carrier unison and glide.
 
 The roadmap is in `docs/vocade-plan.md`: Phase 1 DSP core, I/O and parameters; Phase 2 character and the built-in carrier's full voice; Phase 3 the faceplate (held for Paul's sign-off) and factory presets; Phase 4 polish. Each later phase gets its own brief.
 

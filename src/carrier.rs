@@ -17,9 +17,24 @@
 //! - Robot mode is a voice of its own: with no note held it plays Robot
 //!   Pitch, so the voice speaks with no MIDI at all. A held note takes over,
 //!   and robot pitch comes back when the last note is released.
+//! - Unison plays 1 to 7 copies of every voice, each with its own
+//!   oscillators, tuned apart by Detune and spread across the stereo field
+//!   by Spread. Each copy is placed with a constant-power pan and the copies
+//!   share the voice's level by power (each at 1/√n), so adding copies keeps
+//!   the loudness about the same. The copies start at fixed, uneven points
+//!   in their cycle, so they do not add up in step when a note starts. One
+//!   copy is the carrier as it was before unison: in the centre, on the
+//!   note's pitch, the same on both sides.
+//! - Glide slides a new note from the pitch before it, evenly in pitch, and
+//!   lands on the note's pitch after the set time. Mono glides from the last
+//!   note played, once the voice has restarted; Legato glides only while
+//!   notes overlap, so a note after a gap starts on its pitch. Poly notes
+//!   start on their pitch, as do robot mode's.
 //! - Every voice starts and stops with a short ramp, and a stolen or
 //!   restarted voice ramps down before it starts its new note, so nothing
-//!   clicks. Levels, the pulse width and the sub shape glide.
+//!   clicks. Levels, the pulse width, the sub shape and each unison copy's
+//!   place in the stereo field glide; a copy Unison adds or removes fades in
+//!   or out.
 //! - Notes come from the note input: CLAP notes (mirrored as MIDI) and MIDI,
 //!   on any channel, at their sample offsets. Velocity is not used: every
 //!   note plays at the same level as robot mode.
@@ -47,6 +62,20 @@ const NOTE_RAMP_SECONDS: f64 = 0.005;
 /// No oscillator runs faster than this share of the sample rate, so the
 /// band-limiting stays sound for any note at any sample rate.
 const MAX_STEP: f32 = 0.45;
+
+/// The most copies of each voice Unison plays.
+pub(crate) const MAX_UNISON: usize = 7;
+
+/// How far Detune at 100 % tunes the outermost unison copies from the note,
+/// either way, in cents.
+const MAX_DETUNE_CENTS: f64 = 50.0;
+
+/// Where each unison copy's oscillators start in their cycle when a note
+/// starts. The first copy starts at the top, as the carrier did before
+/// unison. The others are spread unevenly, chosen so that for any number of
+/// copies the first few harmonics add up by power, about as loud as one
+/// copy, rather than in step (much louder) or cancelling.
+const START_PHASES: [f32; MAX_UNISON] = [0.0, 0.236, 0.859, 0.283, 0.332, 0.454, 0.003];
 
 /// The MIDI controllers that release every note: all sound off and all notes
 /// off.
@@ -192,26 +221,13 @@ struct Blend {
     sub_square: f32,
 }
 
-/// One voice of the carrier: its note, its oscillators and its level ramp.
+/// One copy of a voice's oscillators: the saw and pulse, the sub and the
+/// noise, with the band-limiting corrections still to come.
 #[derive(Clone, Copy)]
-struct Voice {
-    /// The MIDI note it plays.
-    key: u8,
-    /// True while its note is held (a note voice) or wanted (the robot).
-    on: bool,
-    /// A note waiting to start once this voice has ramped down.
-    next: Option<u8>,
-    /// Its level, ramping towards 1 while on and 0 otherwise.
-    gain: f32,
-    /// When it started its note, for choosing which voice to steal.
-    started: u64,
-    /// When its note was released, for choosing which voice to steal.
-    released: u64,
-    /// The oscillators' phases, in cycles: the saw and pulse, and the sub.
+struct Osc {
+    /// The phases, in cycles: the saw and pulse, and the sub.
     phase: f32,
     sub_phase: f32,
-    /// How far the main oscillator moves per sample, in cycles.
-    step: f32,
     /// The white noise generator's state (xorshift), never zero.
     noise: u32,
     /// The next four samples of the blend, oldest first: the band-limiting
@@ -219,81 +235,16 @@ struct Voice {
     ahead: [f32; 4],
 }
 
-impl Voice {
-    fn silent(seed: u32) -> Self {
-        Self {
-            key: 0,
-            on: false,
-            next: None,
-            gain: 0.0,
-            started: 0,
-            released: 0,
-            phase: 0.0,
-            sub_phase: 0.0,
-            step: 0.0,
-            noise: seed | 1,
-            ahead: [0.0; 4],
-        }
+impl Osc {
+    const fn silent(seed: u32) -> Self {
+        Self { phase: 0.0, sub_phase: 0.0, noise: seed | 1, ahead: [0.0; 4] }
     }
 
-    /// True when it makes no sound and has nothing to start.
-    fn is_idle(&self) -> bool {
-        !self.on && self.next.is_none() && self.gain == 0.0
-    }
-
-    /// True when its note is held or about to start: what Poly counts as a
-    /// busy voice.
-    fn is_wanted(&self) -> bool {
-        self.on || self.next.is_some()
-    }
-
-    /// Starts `key` from the top of its waveform, ramping up from silence.
-    fn start(&mut self, key: u8, step: f32, now: u64) {
-        self.key = key;
-        self.on = true;
-        self.next = None;
-        self.started = now;
-        self.phase = 0.0;
-        self.sub_phase = 0.0;
-        self.step = step;
+    /// Starts again at `phase` in the cycle, with nothing still to come.
+    fn start(&mut self, phase: f32) {
+        self.phase = phase;
+        self.sub_phase = phase;
         self.ahead = [0.0; 4];
-    }
-
-    /// Moves to `key` without a restart: the phases carry on, so the pitch
-    /// changes without a click.
-    fn glide_to(&mut self, key: u8, step: f32) {
-        self.key = key;
-        self.step = step;
-    }
-
-    /// Lets go of its note: it ramps down to silence.
-    fn release(&mut self, now: u64) {
-        if self.on {
-            self.on = false;
-            self.released = now;
-        }
-    }
-
-    /// Ramps down, then starts `key`.
-    fn restart_with(&mut self, key: u8, now: u64) {
-        self.release(now);
-        self.next = Some(key);
-    }
-
-    /// Moves the level ramp on by one sample, starting the waiting note
-    /// once the voice is silent.
-    #[inline]
-    fn ramp(&mut self, ramp_step: f32, steps: &[f32; 128], now: u64) {
-        if self.on {
-            self.gain = (self.gain + ramp_step).min(1.0);
-        } else {
-            self.gain = (self.gain - ramp_step).max(0.0);
-            if self.gain == 0.0
-                && let Some(key) = self.next
-            {
-                self.start(key, steps[usize::from(key)], now);
-            }
-        }
     }
 
     /// The next sample of white noise, in −1 to 1.
@@ -308,11 +259,10 @@ impl Voice {
         (x as i32) as f32 * (1.0 / 2_147_483_648.0)
     }
 
-    /// Runs the oscillators one sample and returns the voice's output: the
-    /// blend from two samples ago, at the voice's level.
+    /// Runs the oscillators one sample, `dt` cycles on, and returns the
+    /// blend from two samples ago.
     #[inline]
-    fn tick(&mut self, blend: &Blend) -> f32 {
-        let dt = self.step;
+    fn tick(&mut self, blend: &Blend, dt: f32) -> f32 {
         let w = blend.width;
 
         // The saw and the pulse share one phase. Each jump between the
@@ -363,9 +313,312 @@ impl Voice {
             + blend.sub_sine * sine
             + blend.sub_square * square;
 
-        let out = self.ahead[0] * self.gain;
+        let out = self.ahead[0];
         self.ahead = [self.ahead[1], self.ahead[2], self.ahead[3], 0.0];
         out
+    }
+}
+
+/// One voice of the carrier: its note, its pitch, its unison copies and its
+/// level ramp.
+#[derive(Clone, Copy)]
+struct Voice {
+    /// The MIDI note it plays.
+    key: u8,
+    /// True while its note is held (a note voice) or wanted (the robot).
+    on: bool,
+    /// A note waiting to start once this voice has ramped down.
+    next: Option<u8>,
+    /// How many samples the waiting note glides for when it starts: 0
+    /// starts it on its pitch.
+    next_glide: u32,
+    /// Its level, ramping towards 1 while on and 0 otherwise.
+    gain: f32,
+    /// When it started its note, for choosing which voice to steal.
+    started: u64,
+    /// When its note was released, for choosing which voice to steal.
+    released: u64,
+    /// How far the main oscillator moves per sample, in cycles, at the
+    /// note's pitch: the copies are tuned from it. 0 until it plays a note.
+    step: f32,
+    /// A glide: the step it lands on, the step on the way (more precise
+    /// than `step`, so a long glide does not drift), what that is
+    /// multiplied by each sample (an even slide in pitch), and how many
+    /// samples it has left. No glide while `glide_left` is 0.
+    glide_target: f32,
+    glide_step: f64,
+    glide_factor: f64,
+    glide_left: u32,
+    /// The unison copies. The carrier says how many sound.
+    oscs: [Osc; MAX_UNISON],
+}
+
+impl Voice {
+    /// A silent voice whose noise starts from `seed`: the first copy's
+    /// from `seed` itself, the others' from seeds of their own.
+    fn silent(seed: u32) -> Self {
+        Self {
+            key: 0,
+            on: false,
+            next: None,
+            next_glide: 0,
+            gain: 0.0,
+            started: 0,
+            released: 0,
+            step: 0.0,
+            glide_target: 0.0,
+            glide_step: 0.0,
+            glide_factor: 1.0,
+            glide_left: 0,
+            oscs: std::array::from_fn(|copy| {
+                let copy = u32::try_from(copy).unwrap_or(u32::MAX);
+                Osc::silent(seed ^ 0x85EB_CA6B_u32.wrapping_mul(copy))
+            }),
+        }
+    }
+
+    /// True when it makes no sound and has nothing to start.
+    fn is_idle(&self) -> bool {
+        !self.on && self.next.is_none() && self.gain == 0.0
+    }
+
+    /// True when its note is held or about to start: what Poly counts as a
+    /// busy voice.
+    fn is_wanted(&self) -> bool {
+        self.on || self.next.is_some()
+    }
+
+    /// Starts `key` from the top of its waveform (each unison copy from its
+    /// own start), ramping up from silence. With `glide` samples to glide,
+    /// the pitch slides there from the last one this voice played.
+    fn start(&mut self, key: u8, step: f32, now: u64, glide: u32) {
+        self.key = key;
+        self.on = true;
+        self.next = None;
+        self.started = now;
+        for (osc, &phase) in self.oscs.iter_mut().zip(&START_PHASES) {
+            osc.start(phase);
+        }
+        self.set_pitch(step, glide);
+    }
+
+    /// Moves to `key` without a restart: the phases carry on, so the pitch
+    /// changes without a click, gliding over `glide` samples.
+    fn glide_to(&mut self, key: u8, step: f32, glide: u32) {
+        self.key = key;
+        self.set_pitch(step, glide);
+    }
+
+    /// Heads for `step`: at once with no glide or no pitch to glide from,
+    /// otherwise evenly in pitch over `glide` samples, from where it is.
+    #[allow(clippy::float_cmp)]
+    fn set_pitch(&mut self, step: f32, glide: u32) {
+        if glide == 0 || self.step <= 0.0 || self.step == step {
+            self.step = step;
+            self.glide_left = 0;
+        } else {
+            self.glide_target = step;
+            self.glide_step = f64::from(self.step);
+            self.glide_factor = (f64::from(step) / self.glide_step).powf(1.0 / f64::from(glide));
+            self.glide_left = glide;
+        }
+    }
+
+    /// Lands a glide on its pitch at once.
+    fn land_glide(&mut self) {
+        if self.glide_left > 0 {
+            self.step = self.glide_target;
+            self.glide_left = 0;
+        }
+    }
+
+    /// Lets go of its note: it ramps down to silence.
+    fn release(&mut self, now: u64) {
+        if self.on {
+            self.on = false;
+            self.released = now;
+        }
+    }
+
+    /// Ramps down, then starts `key`, gliding to it over `glide` samples.
+    fn restart_with(&mut self, key: u8, now: u64, glide: u32) {
+        self.release(now);
+        self.next = Some(key);
+        self.next_glide = glide;
+    }
+
+    /// Moves the level ramp on by one sample, starting the waiting note
+    /// once the voice is silent.
+    #[inline]
+    fn ramp(&mut self, ramp_step: f32, steps: &[f32; 128], now: u64) {
+        if self.on {
+            self.gain = (self.gain + ramp_step).min(1.0);
+        } else {
+            self.gain = (self.gain - ramp_step).max(0.0);
+            if self.gain == 0.0
+                && let Some(key) = self.next
+            {
+                self.start(key, steps[usize::from(key)], now, self.next_glide);
+            }
+        }
+    }
+
+    /// Runs the voice one sample and returns its output, left and right:
+    /// the sounding unison copies, each tuned and placed by `unison`, at the
+    /// voice's level.
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    fn tick(&mut self, blend: &Blend, unison: &Unison) -> (f32, f32) {
+        if self.glide_left > 0 {
+            self.glide_left -= 1;
+            self.glide_step *= self.glide_factor;
+            self.step = if self.glide_left == 0 { self.glide_target } else { self.glide_step as f32 };
+        }
+        let (mut left, mut right) = (0.0, 0.0);
+        let copies = self.oscs.iter_mut().zip(&unison.ratio).zip(unison.left.iter().zip(&unison.right));
+        for ((osc, &ratio), (&to_left, &to_right)) in copies.take(unison.sounding) {
+            let out = osc.tick(blend, (self.step * ratio).min(MAX_STEP));
+            left += out * to_left;
+            right += out * to_right;
+        }
+        (left * self.gain, right * self.gain)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unison
+// ---------------------------------------------------------------------------
+
+/// Where unison copy `copy` of `count` sits, from −1 to 1: the copies are
+/// evenly spaced, and the first ones are nearest the middle, so adding copies
+/// adds them at the edges. One copy sits at 0.
+#[allow(clippy::cast_precision_loss)]
+fn unison_place(count: usize, copy: usize) -> f64 {
+    if count <= 1 {
+        return 0.0;
+    }
+    let spacing = 2.0 / (count - 1) as f64;
+    if count % 2 == 1 {
+        // 0, −1, +1, −2, +2, … spacings.
+        let side = if copy % 2 == 1 { -1.0 } else { 1.0 };
+        side * ((copy + 1) / 2) as f64 * spacing
+    } else {
+        // −½, +½, −1½, +1½, … spacings.
+        let side = if copy % 2 == 0 { -1.0 } else { 1.0 };
+        side * ((copy / 2) as f64 + 0.5) * spacing
+    }
+}
+
+/// How the unison copies are tuned and placed, shared by every voice.
+struct Unison {
+    /// Unison, Detune and Spread as they were last laid out.
+    count: usize,
+    detune: f64,
+    spread: f64,
+    /// How many copies sound: Unison's count, or more while copies it no
+    /// longer wants fade out.
+    sounding: usize,
+    /// Each copy's step against the note's.
+    ratio: [f32; MAX_UNISON],
+    /// Each copy's level on the left and on the right, and the glides
+    /// that take them there.
+    left: [f32; MAX_UNISON],
+    right: [f32; MAX_UNISON],
+    left_glides: [Glide; MAX_UNISON],
+    right_glides: [Glide; MAX_UNISON],
+    left_targets: [f32; MAX_UNISON],
+    right_targets: [f32; MAX_UNISON],
+    /// True while a level is still gliding.
+    moving: bool,
+}
+
+impl Unison {
+    /// Laid out for `t`, every copy resting on its level.
+    fn at(t: &Targets, sample_rate: f64) -> Self {
+        let mut unison = Self {
+            count: 0,
+            detune: f64::NAN,
+            spread: f64::NAN,
+            sounding: 0,
+            ratio: [1.0; MAX_UNISON],
+            left: [0.0; MAX_UNISON],
+            right: [0.0; MAX_UNISON],
+            left_glides: [Glide::at(0.0, sample_rate); MAX_UNISON],
+            right_glides: [Glide::at(0.0, sample_rate); MAX_UNISON],
+            left_targets: [0.0; MAX_UNISON],
+            right_targets: [0.0; MAX_UNISON],
+            moving: false,
+        };
+        unison.follow(t);
+        unison.settle(sample_rate);
+        unison
+    }
+
+    /// Lays the copies out again if Unison, Detune or Spread have moved:
+    /// their tuning changes at once (their phases carry on, so it does not
+    /// click), their levels glide.
+    #[allow(clippy::float_cmp, clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    fn follow(&mut self, t: &Targets) {
+        if t.unison == self.count && t.detune == self.detune && t.spread == self.spread {
+            return;
+        }
+        self.count = t.unison;
+        self.detune = t.detune;
+        self.spread = t.spread;
+        // Each copy at the same power, 1/n of one, so n of them, out of
+        // step, are as loud as one. Each is placed with a constant-power
+        // pan whose middle is 1 on both sides: one copy, in the middle, is
+        // exactly the carrier without unison.
+        let share = (1.0 / t.unison as f64).sqrt();
+        let cents = t.detune * MAX_DETUNE_CENTS;
+        let copies = self.ratio.iter_mut().zip(self.left_targets.iter_mut().zip(self.right_targets.iter_mut()));
+        for (copy, (ratio, (left, right))) in copies.enumerate() {
+            if copy < t.unison {
+                let place = unison_place(t.unison, copy);
+                *ratio = (place * cents / 1200.0).exp2() as f32;
+                let pan = (place * t.spread).clamp(-1.0, 1.0);
+                *left = (share * (1.0 - pan).sqrt()) as f32;
+                *right = (share * (1.0 + pan).sqrt()) as f32;
+            } else {
+                // Fading out, still tuned where it was.
+                *left = 0.0;
+                *right = 0.0;
+            }
+        }
+        self.sounding = self.sounding.max(t.unison);
+        self.moving = true;
+    }
+
+    /// Moves the levels on by one sample, and stops sounding the copies
+    /// that have faded out.
+    #[inline]
+    #[allow(clippy::float_cmp)]
+    fn next(&mut self) {
+        if !self.moving {
+            return;
+        }
+        let mut moving = false;
+        let lefts = self.left.iter_mut().zip(self.left_glides.iter_mut()).zip(&self.left_targets);
+        let rights = self.right.iter_mut().zip(self.right_glides.iter_mut()).zip(&self.right_targets);
+        for (((left, left_glide), &left_target), ((right, right_glide), &right_target)) in lefts.zip(rights).take(self.sounding) {
+            *left = left_glide.next(left_target);
+            *right = right_glide.next(right_target);
+            moving |= *left != left_target || *right != right_target;
+        }
+        while self.sounding > self.count && self.left[self.sounding - 1] == 0.0 && self.right[self.sounding - 1] == 0.0 {
+            self.sounding -= 1;
+        }
+        self.moving = moving;
+    }
+
+    /// Lands every level on its target at once.
+    fn settle(&mut self, sample_rate: f64) {
+        self.left = self.left_targets;
+        self.right = self.right_targets;
+        self.left_glides = self.left_targets.map(|level| Glide::at(level, sample_rate));
+        self.right_glides = self.right_targets.map(|level| Glide::at(level, sample_rate));
+        self.sounding = self.count;
+        self.moving = false;
     }
 }
 
@@ -435,12 +688,20 @@ struct Targets {
     robot: bool,
     robot_key: u8,
     mode: VoiceMode,
+    /// How many unison copies, 1 to [`MAX_UNISON`].
+    unison: usize,
+    /// Detune and Spread, as shares of their full amount.
+    detune: f64,
+    spread: f64,
+    /// Glide, in milliseconds.
+    glide_ms: f64,
 }
 
 impl Targets {
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_possible_wrap)]
     fn read(params: &VocadeParams) -> Self {
         let share = |percent: f64| (percent / 100.0).clamp(0.0, 1.0) as f32;
+        let share_f64 = |percent: f64| (percent / 100.0).clamp(0.0, 1.0);
         Self {
             saw: share(params.saw_level.effective_target()),
             pulse: share(params.pulse_level.effective_target()),
@@ -451,6 +712,10 @@ impl Targets {
             robot: params.robot_mode.value(),
             robot_key: params.robot_pitch.value().clamp(0, 127) as u8,
             mode: params.voice_mode.value(),
+            unison: params.unison.value().clamp(1, MAX_UNISON as i64) as usize,
+            detune: share_f64(params.detune.effective_target()),
+            spread: share_f64(params.spread.effective_target()),
+            glide_ms: params.glide.effective_target().clamp(0.0, 1000.0),
         }
     }
 }
@@ -507,6 +772,7 @@ pub(crate) struct BuiltInCarrier {
     /// Counts note events, to tell which voice started or ended first.
     clock: u64,
     glides: Glides,
+    unison: Unison,
 }
 
 impl BuiltInCarrier {
@@ -523,6 +789,7 @@ impl BuiltInCarrier {
             mode: t.mode,
             clock: 0,
             glides: Glides::at(&t, sample_rate),
+            unison: Unison::at(&t, sample_rate),
         };
         carrier.reset(params, sample_rate);
         carrier
@@ -548,6 +815,13 @@ impl BuiltInCarrier {
         self.mode = t.mode;
         self.clock = 0;
         self.glides = Glides::at(&t, sample_rate);
+        self.unison = Unison::at(&t, sample_rate);
+    }
+
+    /// Glide's time in samples.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn glide_samples(&self, t: &Targets) -> u32 {
+        (t.glide_ms * 0.001 * self.sample_rate).round().clamp(0.0, f64::from(u32::MAX)) as u32
     }
 
     /// Writes the next `left.len()` samples of the stereo carrier to `left`
@@ -564,15 +838,15 @@ impl BuiltInCarrier {
     ) {
         let t = Targets::read(params);
         self.follow_mode(&t);
+        self.unison.follow(&t);
         let len = left.len();
         let mut pos = 0;
         while pos < len {
             self.apply_due(input, start + pos, &t);
             let until = Self::next_event_in(input, start, len);
-            self.render_span(&t, &mut left[pos..until]);
+            self.render_span(&t, &mut left[pos..until], &mut right[pos..until]);
             pos = until;
         }
-        right.copy_from_slice(left);
     }
 
     /// Plays the note events of `input` that fall in the next `len` samples,
@@ -591,7 +865,12 @@ impl BuiltInCarrier {
                 voice.ramp(self.ramp_step, &self.steps, self.clock);
             }
         }
+        for voice in &mut self.voices {
+            voice.land_glide();
+        }
         self.glides = Glides::at(&t, self.sample_rate);
+        self.unison.follow(&t);
+        self.unison.settle(self.sample_rate);
     }
 
     /// Plays every note event of `input` not yet played: for the events at
@@ -615,21 +894,26 @@ impl BuiltInCarrier {
         input.peek().map_or(len, |offset| (offset as usize).saturating_sub(start).min(len))
     }
 
-    /// Renders `out.len()` samples with no event among them.
-    fn render_span(&mut self, t: &Targets, out: &mut [f32]) {
+    /// Renders `left.len()` samples, left and right, with no event among
+    /// them.
+    fn render_span(&mut self, t: &Targets, left: &mut [f32], right: &mut [f32]) {
         self.update_robot(t);
         let (ramp_step, now) = (self.ramp_step, self.clock);
-        for sample in out.iter_mut() {
+        for (left, right) in left.iter_mut().zip(right.iter_mut()) {
             let blend = self.glides.next(t);
-            let mut sum = 0.0;
+            self.unison.next();
+            let (mut sum_left, mut sum_right) = (0.0, 0.0);
             for voice in &mut self.voices {
                 if voice.is_idle() {
                     continue;
                 }
                 voice.ramp(ramp_step, &self.steps, now);
-                sum += voice.tick(&blend);
+                let (l, r) = voice.tick(&blend, &self.unison);
+                sum_left += l;
+                sum_right += r;
             }
-            *sample = sum;
+            *left = sum_left;
+            *right = sum_right;
         }
     }
 
@@ -642,9 +926,9 @@ impl BuiltInCarrier {
         let robot = &mut self.voices[ROBOT];
         if wanted {
             if robot.is_idle() {
-                robot.start(t.robot_key, step, now);
+                robot.start(t.robot_key, step, now, 0);
             } else if robot.key != t.robot_key {
-                robot.glide_to(t.robot_key, step);
+                robot.glide_to(t.robot_key, step, 0);
             }
             robot.on = true;
         } else {
@@ -663,20 +947,21 @@ impl BuiltInCarrier {
     fn apply(&mut self, action: NoteAction, t: &Targets) {
         self.follow_mode(t);
         self.clock += 1;
+        let glide = self.glide_samples(t);
         match action {
             NoteAction::On(key) => {
                 let overlapping = !self.held.is_empty();
                 self.held.press(key);
                 match self.mode {
                     VoiceMode::Poly => self.poly_on(key),
-                    VoiceMode::Mono | VoiceMode::Legato => self.mono_on(key, overlapping),
+                    VoiceMode::Mono | VoiceMode::Legato => self.mono_on(key, overlapping, glide),
                 }
             }
             NoteAction::Off(key) => {
                 self.held.remove(key);
                 match self.mode {
                     VoiceMode::Poly => self.poly_off(key),
-                    VoiceMode::Mono | VoiceMode::Legato => self.mono_off(key),
+                    VoiceMode::Mono | VoiceMode::Legato => self.mono_off(key, glide),
                 }
             }
             NoteAction::AllOff => {
@@ -712,7 +997,7 @@ impl BuiltInCarrier {
             }
             VoiceMode::Mono | VoiceMode::Legato => {
                 if let Some(key) = self.held.last() {
-                    self.voices[0].restart_with(key, now);
+                    self.voices[0].restart_with(key, now, 0);
                 }
             }
         }
@@ -734,7 +1019,7 @@ impl BuiltInCarrier {
             return;
         }
         if let Some(voice) = voices.iter_mut().find(|v| v.is_idle()) {
-            voice.start(key, step, now);
+            voice.start(key, step, now, 0);
             return;
         }
         let steal = voices
@@ -745,7 +1030,7 @@ impl BuiltInCarrier {
             .or_else(|| voices.iter().enumerate().min_by_key(|(_, v)| v.started))
             .map_or(0, |(i, _)| i);
         let voice = &mut voices[steal];
-        voice.restart_with(key, now);
+        voice.restart_with(key, now, 0);
         voice.started = now;
     }
 
@@ -762,26 +1047,29 @@ impl BuiltInCarrier {
     }
 
     /// Mono and Legato: `key` takes over the one voice. Legato moves the
-    /// pitch of a sounding note while notes overlap; otherwise the voice
-    /// ramps down and restarts.
-    fn mono_on(&mut self, key: u8, overlapping: bool) {
+    /// pitch of a sounding note while notes overlap, gliding over `glide`
+    /// samples; otherwise the voice ramps down and restarts. Mono glides
+    /// from the last note played as the new one starts; Legato's restarted
+    /// notes start on their pitch.
+    fn mono_on(&mut self, key: u8, overlapping: bool, glide: u32) {
         let now = self.clock;
         let step = self.steps[usize::from(key)];
         let legato = self.mode == VoiceMode::Legato;
+        let restart_glide = if legato { 0 } else { glide };
         let voice = &mut self.voices[0];
         if voice.is_idle() {
-            voice.start(key, step, now);
+            voice.start(key, step, now, restart_glide);
         } else if legato && overlapping && voice.on {
-            voice.glide_to(key, step);
+            voice.glide_to(key, step, glide);
         } else {
-            voice.restart_with(key, now);
+            voice.restart_with(key, now, restart_glide);
         }
     }
 
     /// Mono and Legato: lets go of `key`. If it was sounding and other keys
     /// are still held, the last of them takes over: Legato moves to it,
-    /// Mono restarts on it.
-    fn mono_off(&mut self, key: u8) {
+    /// Mono restarts on it, each gliding over `glide` samples.
+    fn mono_off(&mut self, key: u8, glide: u32) {
         let now = self.clock;
         let back_to = self.held.last();
         let legato = self.mode == VoiceMode::Legato;
@@ -795,8 +1083,8 @@ impl BuiltInCarrier {
             return;
         }
         match back_to {
-            Some(next) if legato => voice.glide_to(next, step),
-            Some(next) => voice.restart_with(next, now),
+            Some(next) if legato => voice.glide_to(next, step, glide),
+            Some(next) => voice.restart_with(next, now, glide),
             None => voice.release(now),
         }
     }
@@ -825,6 +1113,19 @@ impl BuiltInCarrier {
     pub(crate) fn note_gains(&self) -> [f32; MAX_VOICES] {
         std::array::from_fn(|i| self.voices[i].gain)
     }
+
+    /// How far the first note voice's main oscillator moves per sample:
+    /// its pitch, on the way through a glide.
+    #[cfg(test)]
+    pub(crate) fn first_voice_step(&self) -> f32 {
+        self.voices[0].step
+    }
+
+    /// How far the main oscillator moves per sample on `key`.
+    #[cfg(test)]
+    pub(crate) fn step_of(&self, key: u8) -> f32 {
+        self.steps[usize::from(key)]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -833,7 +1134,7 @@ impl BuiltInCarrier {
 
 
 #[cfg(test)]
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::float_cmp)]
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::float_cmp)]
 mod tests {
     use std::f64::consts::{PI, TAU};
 
@@ -889,9 +1190,17 @@ mod tests {
             Self { params, carrier, sample_rate }
         }
 
-        /// Renders `len` samples (one side: the two are the same), with
-        /// `events` (sample offset, action) played at their offsets.
+        /// Renders `len` samples (one side: at Unison 1 the two are the
+        /// same), with `events` (sample offset, action) played at their
+        /// offsets.
         fn play(&mut self, len: usize, events: &[(u32, NoteAction)]) -> Vec<f32> {
+            let (left, right) = self.play_stereo(len, events);
+            assert_eq!(left, right, "the carrier is the same on both sides");
+            left
+        }
+
+        /// As [`Self::play`], both sides.
+        fn play_stereo(&mut self, len: usize, events: &[(u32, NoteAction)]) -> (Vec<f32>, Vec<f32>) {
             let midi: Vec<MidiEvent> = events
                 .iter()
                 .map(|&(at, action)| {
@@ -912,8 +1221,7 @@ mod tests {
                 start = end;
             }
             self.carrier.finish(&self.params, &mut input);
-            assert_eq!(left, right, "the carrier is the same on both sides");
-            left
+            (left, right)
         }
 
         /// Renders `blocks` blocks of 16 samples, the first with `events`,
@@ -1308,22 +1616,421 @@ mod tests {
     #[test]
     fn the_carrier_is_finite_and_bounded() {
         for sample_rate in [44_100.0, 48_000.0, 96_000.0, 192_000.0] {
-            for width in [5.0, 95.0] {
+            for (width, unison) in [(5.0, 1), (95.0, 1), (5.0, 7), (95.0, 7)] {
                 let mut player = Player::new(sample_rate, |p| {
                     for level in [&p.saw_level, &p.pulse_level, &p.noise_level, &p.sub_level] {
                         level.set_value(100.0);
                     }
                     p.pulse_width.set_value(width);
                     p.sub_shape.set_value(SubShape::Square);
+                    p.unison.set_value(unison);
+                    p.detune.set_value(100.0);
                 });
                 let events: Vec<(u32, NoteAction)> = (0..8).map(|i| (i, NoteAction::On(120 + i as u8))).collect();
-                let out = player.play(8_000, &events);
-                let what = format!("{sample_rate} Hz, width {width} %");
-                assert!(out.iter().all(|s| s.is_finite()), "{what}: not finite");
-                // Each voice's blend stays under 6.
-                let level = peak(&[out]);
-                assert!(level < 48.0, "{what}: a peak of {level}");
+                let (left, right) = player.play_stereo(8_000, &events);
+                let what = format!("{sample_rate} Hz, width {width} %, unison {unison}");
+                assert!(left.iter().chain(&right).all(|s| s.is_finite()), "{what}: not finite");
+                // Each copy's blend stays under 6, and a voice's copies add
+                // up to at most √(2n) of one on either side (one copy is 1).
+                let copies = if unison == 1 { 1.0 } else { (2.0 * unison as f32).sqrt() };
+                let level = peak(&[left, right]);
+                assert!(level < 48.0 * copies, "{what}: a peak of {level}");
             }
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Unison and glide
+    // -----------------------------------------------------------------------
+
+    /// One voice of the carrier as it was before unison and glide: the
+    /// oscillators and level ramp it ran, kept here as they were, to check
+    /// that Unison 1 still plays exactly that.
+    struct Phase1Voice {
+        gain: f32,
+        phase: f32,
+        sub_phase: f32,
+        step: f32,
+        noise: u32,
+        ahead: [f32; 4],
+    }
+
+    impl Phase1Voice {
+        fn new(step: f32, seed: u32) -> Self {
+            Self { gain: 0.0, phase: 0.0, sub_phase: 0.0, step, noise: seed | 1, ahead: [0.0; 4] }
+        }
+
+        #[allow(clippy::cast_possible_wrap)]
+        fn white(&mut self) -> f32 {
+            let mut x = self.noise;
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            self.noise = x;
+            (x as i32) as f32 * (1.0 / 2_147_483_648.0)
+        }
+
+        /// Ramps up one sample, then runs the oscillators one sample.
+        fn tick(&mut self, blend: &Blend, ramp_step: f32) -> f32 {
+            self.gain = (self.gain + ramp_step).min(1.0);
+            let dt = self.step;
+            let w = blend.width;
+            let before = self.phase;
+            let mut phase = before + dt;
+            if before < w && phase >= w {
+                add_step(&mut self.ahead, (phase - w) / dt, -2.0 * blend.pulse);
+            }
+            if phase >= 1.0 {
+                phase -= 1.0;
+                let frac = phase / dt;
+                add_step(&mut self.ahead, frac, 2.0 * (blend.pulse - blend.saw));
+                if phase >= w {
+                    add_step(&mut self.ahead, (phase - w) / dt, -2.0 * blend.pulse);
+                }
+            }
+            self.phase = phase;
+            let sub_dt = 0.5 * dt;
+            let sub_before = self.sub_phase;
+            let mut sub = sub_before + sub_dt;
+            if sub_before < 0.5 && sub >= 0.5 {
+                add_step(&mut self.ahead, (sub - 0.5) / sub_dt, -2.0 * blend.sub_square);
+            }
+            if sub >= 1.0 {
+                sub -= 1.0;
+                add_step(&mut self.ahead, sub / sub_dt, 2.0 * blend.sub_square);
+            }
+            self.sub_phase = sub;
+            let saw = 2.0 * phase - 1.0;
+            let pulse = (if phase < w { 1.0 } else { -1.0 }) - (2.0 * w - 1.0);
+            let square = if sub < 0.5 { 1.0 } else { -1.0 };
+            let sine = if blend.sub_sine == 0.0 { 0.0 } else { (std::f32::consts::TAU * sub).sin() };
+            let noise = if blend.noise == 0.0 { 0.0 } else { self.white() };
+            self.ahead[2] += blend.saw * saw
+                + blend.pulse * pulse
+                + blend.noise * noise
+                + blend.sub_sine * sine
+                + blend.sub_square * square;
+            let out = self.ahead[0] * self.gain;
+            self.ahead = [self.ahead[1], self.ahead[2], self.ahead[3], 0.0];
+            out
+        }
+    }
+
+    /// At Unison 1 the carrier plays exactly what it played before unison
+    /// and glide, sample for sample, the same on both sides, whatever
+    /// Detune, Spread and Glide are set to: the default patch in robot mode,
+    /// and a chord with every oscillator sounding.
+    #[test]
+    fn unison_1_plays_the_carrier_as_it_was() {
+        type Setup = fn(&VocadeParams);
+        let chord: Setup = |p| {
+            p.robot_mode.set_value(false);
+            p.saw_level.set_value(60.0);
+            p.pulse_level.set_value(70.0);
+            p.pulse_width.set_value(30.0);
+            p.noise_level.set_value(20.0);
+            p.sub_level.set_value(50.0);
+            p.sub_shape.set_value(SubShape::Square);
+        };
+        let cases: [(&str, Setup, &[u8]); 3] =
+            [("the default patch in robot mode", |_| {}, &[]), ("a chord", chord, &[45, 52, 64]), ("a high note", chord, &[100])];
+        for (name, setup, keys) in cases {
+            for (detune, spread, glide) in [(25.0, 100.0, 0.0), (100.0, 0.0, 300.0), (0.0, 50.0, 1000.0)] {
+                let mut player = Player::new(SR, |p| {
+                    setup(p);
+                    p.unison.set_value(1);
+                    p.detune.set_value(detune);
+                    p.spread.set_value(spread);
+                    p.glide.set_value(glide);
+                });
+                let events: Vec<(u32, NoteAction)> = keys.iter().map(|&k| (0, NoteAction::On(k))).collect();
+                let (left, right) = player.play_stereo(6_000, &events);
+
+                let t = Targets::read(&player.params);
+                let mut glides = Glides::at(&t, SR);
+                let seed = |voice: u32| 0x9E37_79B9_u32.wrapping_mul(voice + 1);
+                let mut voices: Vec<Phase1Voice> = keys
+                    .iter()
+                    .zip(0..)
+                    .map(|(&key, voice)| Phase1Voice::new(player.carrier.step_of(key), seed(voice)))
+                    .collect();
+                if keys.is_empty() {
+                    voices.push(Phase1Voice::new(player.carrier.step_of(36), seed(ROBOT as u32)));
+                }
+                let ramp_step = player.carrier.ramp_step;
+                let expected: Vec<f32> = (0..6_000)
+                    .map(|_| {
+                        let blend = glides.next(&t);
+                        voices.iter_mut().fold(0.0, |sum, voice| sum + voice.tick(&blend, ramp_step))
+                    })
+                    .collect();
+                let what = format!("{name}, detune {detune} %, spread {spread} %, glide {glide} ms");
+                assert!(peak(&[expected.clone()]) > 0.3, "{what}: the reference is silent");
+                assert_eq!(left, expected, "{what}: the left side changed");
+                assert_eq!(right, expected, "{what}: the right side changed");
+            }
+        }
+    }
+
+    /// The power of a stereo signal: the mean of both sides' squares.
+    fn stereo_power(left: &[f32], right: &[f32]) -> f64 {
+        let sum: f64 = left.iter().chain(right).map(|&x| f64::from(x).powi(2)).sum();
+        sum / (left.len() + right.len()) as f64
+    }
+
+    /// Adding unison copies keeps the carrier about as loud as one copy:
+    /// within 1 dB for every count from 2 to 7, on the default patch, at the
+    /// default Detune over four seconds and at full Detune over half a
+    /// second. (The copies drift in and out of step as they beat; these
+    /// stretches are long enough for that to even out.)
+    #[test]
+    fn unison_keeps_the_loudness() {
+        for (detune, seconds) in [(25.0, 4.0), (100.0, 0.5)] {
+            let power = |unison: i64| {
+                let mut player = Player::new(SR, |p| {
+                    p.robot_mode.set_value(false);
+                    p.unison.set_value(unison);
+                    p.detune.set_value(detune);
+                });
+                let from = (0.05 * SR) as usize;
+                let len = from + (seconds * SR) as usize;
+                let (left, right) = player.play_stereo(len, &[(0, NoteAction::On(57))]);
+                stereo_power(&left[from..], &right[from..])
+            };
+            let one = power(1);
+            assert!(one > 0.1, "one copy is silent");
+            for unison in 2..=7 {
+                let db = 10.0 * (power(unison) / one).log10();
+                assert!(db.abs() < 1.0, "detune {detune} %, unison {unison}: {db:.2} dB from one copy");
+            }
+        }
+    }
+
+    /// Spread places the unison copies across the stereo field: at full
+    /// Spread the two sides differ widely, at none they are the same. At
+    /// Unison 1 the carrier stays in the centre, the same on both sides,
+    /// whatever Spread is.
+    #[test]
+    fn spread_makes_width_and_unison_1_stays_centred() {
+        let play = |unison: i64, spread: f64| {
+            let mut player = Player::new(SR, |p| {
+                p.robot_mode.set_value(false);
+                p.unison.set_value(unison);
+                p.detune.set_value(100.0);
+                p.spread.set_value(spread);
+            });
+            player.play_stereo(26_400, &[(0, NoteAction::On(57))])
+        };
+        for spread in [0.0, 50.0, 100.0] {
+            let (left, right) = play(1, spread);
+            assert_eq!(left, right, "unison 1 left the centre at spread {spread} %");
+        }
+        let (left, right) = play(7, 0.0);
+        assert_eq!(left, right, "unison 7 at spread 0 % is not in the centre");
+
+        let (left, right) = play(7, 100.0);
+        let (left, right) = (&left[2_400..], &right[2_400..]);
+        let dot = |a: &[f32], b: &[f32]| a.iter().zip(b).map(|(&x, &y)| f64::from(x) * f64::from(y)).sum::<f64>();
+        let correlation = dot(left, right) / (dot(left, left) * dot(right, right)).sqrt();
+        assert!(correlation < 0.85, "unison 7 at full spread is nearly mono: correlation {correlation:.3}");
+        let side: Vec<f32> = left.iter().zip(right).map(|(l, r)| l - r).collect();
+        let mid: Vec<f32> = left.iter().zip(right).map(|(l, r)| l + r).collect();
+        let width = (dot(&side[..], &side[..]) / dot(&mid[..], &mid[..])).sqrt();
+        assert!(width > 0.3, "unison 7 at full spread is narrow: side against mid {width:.3}");
+    }
+
+    /// Plays `len` samples in steps of `chunk`, the first with `events`, and
+    /// returns the first note voice's step after each.
+    fn first_voice_steps(player: &mut Player, len: usize, chunk: usize, events: &[(u32, NoteAction)]) -> Vec<f32> {
+        (0..len / chunk)
+            .map(|i| {
+                player.play_stereo(chunk, if i == 0 { events } else { NONE });
+                player.carrier.first_voice_step()
+            })
+            .collect()
+    }
+
+    /// Glide slides Legato's overlapping notes to the new pitch, evenly in
+    /// pitch, and lands on it exactly at the set time, both ways; the note
+    /// then plays at its pitch. A note after a gap starts on its pitch.
+    #[test]
+    fn legato_glide_reaches_the_note_in_the_set_time() {
+        // 100 ms at 48 kHz.
+        const GLIDE: usize = 4_800;
+        let mut player = Player::new(SR, |p| {
+            saw_only(p);
+            p.voice_mode.set_value(VoiceMode::Legato);
+            p.glide.set_value(100.0);
+        });
+        let (low, high) = (player.carrier.step_of(48), player.carrier.step_of(60));
+        player.play(4_000, &[(0, NoteAction::On(48))]);
+        assert_eq!(player.carrier.first_voice_step(), low, "the first note glided from nowhere");
+
+        for (event, from, to) in [(NoteAction::On(60), low, high), (NoteAction::Off(60), high, low)] {
+            let steps = first_voice_steps(&mut player, GLIDE, 1, &[(0, event)]);
+            // Halfway in time is halfway in pitch: six semitones.
+            let half = f64::from(steps[GLIDE / 2 - 1]) / f64::from(from);
+            let expected = if to > from { 2f64.sqrt() } else { 1.0 / 2f64.sqrt() };
+            assert!((half / expected - 1.0).abs() < 1e-3, "{event:?}: halfway at {half}, not {expected}");
+            assert_ne!(steps[GLIDE - 2], to, "{event:?}: landed early");
+            assert_eq!(steps[GLIDE - 1], to, "{event:?}: did not land at the set time");
+            assert!(steps.windows(2).all(|w| (w[1] - w[0]) * (to - from) >= 0.0), "{event:?}: the glide turned back");
+        }
+
+        let out = player.play(12_000, &[(0, NoteAction::On(60))]);
+        let tone = &out[GLIDE + 2_000..];
+        assert!(player.level(tone, hz(60)) > 0.5, "the note is not playing at its pitch");
+        assert!(player.level(tone, hz(48)) < 0.01, "the old pitch is still playing");
+
+        player.play(4_000, &[(0, NoteAction::Off(60)), (0, NoteAction::Off(48))]);
+        player.play(4_000, &[(0, NoteAction::On(55))]);
+        assert_eq!(player.carrier.first_voice_step(), player.carrier.step_of(55), "a note after a gap glided");
+    }
+
+    /// Mono glides every new note from the last pitch played, after a gap
+    /// too, from when the voice restarts on it, and lands on the note at
+    /// the set time.
+    #[test]
+    fn mono_glides_from_the_last_note() {
+        const GLIDE: usize = 4_800;
+        let ramp = (NOTE_RAMP_SECONDS * SR) as usize;
+        let mut player = Player::new(SR, |p| {
+            saw_only(p);
+            p.voice_mode.set_value(VoiceMode::Mono);
+            p.glide.set_value(100.0);
+        });
+        let (c3, g3, c4) = (player.carrier.step_of(48), player.carrier.step_of(55), player.carrier.step_of(60));
+        player.play(4_000, &[(0, NoteAction::On(48))]);
+        assert_eq!(player.carrier.first_voice_step(), c3, "the first note glided from nowhere");
+
+        // Overlapping: the voice ramps down, then glides as it restarts.
+        let steps = first_voice_steps(&mut player, ramp + GLIDE + 100, 1, &[(0, NoteAction::On(55))]);
+        let mid = steps[ramp + GLIDE / 2];
+        assert!(mid > c3 && mid < g3, "no glide from C3 to G3: {mid}");
+        assert_eq!(steps[ramp + GLIDE + 50], g3, "the glide did not land");
+
+        // After a gap: still from the last note.
+        player.play(4_000, &[(0, NoteAction::Off(48)), (0, NoteAction::Off(55))]);
+        let steps = first_voice_steps(&mut player, GLIDE + 100, 1, &[(0, NoteAction::On(60))]);
+        let mid = steps[GLIDE / 2];
+        assert!(mid > g3 && mid < c4, "no glide from G3 to C4 after a gap: {mid}");
+        assert_eq!(steps[GLIDE + 50], c4, "the glide did not land");
+    }
+
+    /// Poly notes start on their pitch whatever Glide is, and with Glide at
+    /// 0 a Legato move is at once, as before glide.
+    #[test]
+    fn poly_and_glide_0_start_on_the_pitch() {
+        let mut player = Player::new(SR, |p| {
+            saw_only(p);
+            p.glide.set_value(500.0);
+        });
+        player.play(1_000, &[(0, NoteAction::On(48))]);
+        player.play(1_000, &[(0, NoteAction::Off(48)), (500, NoteAction::On(60))]);
+        player.play(1, NONE);
+        let mut steps: Vec<f32> = player.carrier.voices[..MAX_VOICES].iter().filter(|v| v.on).map(|v| v.step).collect();
+        steps.sort_by(f32::total_cmp);
+        assert_eq!(steps, [player.carrier.step_of(60)], "a poly note glided");
+
+        let mut player = Player::new(SR, |p| {
+            saw_only(p);
+            p.voice_mode.set_value(VoiceMode::Legato);
+        });
+        player.play(1_000, &[(0, NoteAction::On(48)), (500, NoteAction::On(60))]);
+        assert_eq!(player.carrier.first_voice_step(), player.carrier.step_of(60));
+    }
+
+    /// Moving Unison, Detune and Spread while a note plays never clicks: a
+    /// copy that Unison adds or removes fades in or out, the copies' places
+    /// glide, and their tuning moves without a jump in phase. On sine subs
+    /// at full level, the largest step between neighbouring samples on
+    /// either side stays within what the sines can move in a sample. Each
+    /// copy is at most √2 on a side and at most 1.03 times the note's pitch
+    /// (50 cents up); with copies fading out as others fade in, at most 8
+    /// copies' worth sound at once. A click is a jump of up to a whole
+    /// copy's swing.
+    #[test]
+    fn unison_detune_and_spread_moves_do_not_click() {
+        let moves: [(&str, fn(&VocadeParams)); 9] = [
+            ("unison 1 to 7", |p| p.unison.set_value(7)),
+            ("spread 100 to 0 %", |p| p.spread.set_value(0.0)),
+            ("spread 0 to 100 %", |p| p.spread.set_value(100.0)),
+            ("detune 25 to 100 %", |p| p.detune.set_value(100.0)),
+            ("unison 7 to 2", |p| p.unison.set_value(2)),
+            ("unison 2 to 5", |p| p.unison.set_value(5)),
+            ("detune 100 to 0 %", |p| p.detune.set_value(0.0)),
+            ("unison 5 to 1", |p| p.unison.set_value(1)),
+            ("unison 1 to 4", |p| p.unison.set_value(4)),
+        ];
+        let mut player = Player::new(SR, |p| {
+            sine_sub_only(p);
+            p.robot_mode.set_value(false);
+        });
+        let sine_move = TAU * 0.5 * hz(48) * 1.03 / SR;
+        let limit = (8.0 * 2f64.sqrt() * sine_move) as f32 + 1e-3;
+        let (mut left, mut right) = player.play_stereo(3_001, &[(0, NoteAction::On(48))]);
+        for (name, change) in moves {
+            change(&player.params);
+            let (l, r) = player.play_stereo(3_001, NONE);
+            // From well before the move to its end.
+            let from = left.len() - 1_000;
+            for (side, (before, after)) in [("left", (&left, &l)), ("right", (&right, &r))] {
+                let around: Vec<f32> = before[from..].iter().chain(after.iter()).copied().collect();
+                let step = largest_step(&around);
+                assert!(step <= limit, "{name}, {side}: a step of {step}, past {limit}");
+            }
+            assert!(peak(&[l.clone(), r.clone()]) > 0.3, "{name}: silent");
+            left.extend(l);
+            right.extend(r);
+        }
+    }
+
+    /// Poly, Mono and Legato lay their notes out at full unison as they do
+    /// with one copy: Poly plays eight and steals the ninth, Mono restarts,
+    /// Legato moves without a restart.
+    #[test]
+    fn voice_modes_behave_at_full_unison() {
+        let full = |p: &VocadeParams| {
+            saw_only(p);
+            p.unison.set_value(7);
+        };
+        let mut player = Player::new(SR, full);
+        let keys: Vec<u8> = (0..9).map(|i| 48 + 2 * i).collect();
+        let eight: Vec<(u32, NoteAction)> = (0..8).map(|i| (100 * i, NoteAction::On(keys[i as usize]))).collect();
+        player.play_stereo(4_000, &eight);
+        assert_eq!(player.carrier.note_keys(), keys[..8]);
+        assert!(player.carrier.note_gains().iter().all(|&g| g == 1.0), "{:?}", player.carrier.note_gains());
+        let (left, _) = player.play_stereo(12_000, &[(0, NoteAction::On(keys[8]))]);
+        assert_eq!(player.carrier.note_keys(), keys[1..], "the first note's voice was not stolen");
+        assert!(player.level(&left[2_000..], hz(keys[0])) < 0.01, "the stolen note still plays");
+
+        let mut mono = Player::new(SR, |p| {
+            full(p);
+            p.voice_mode.set_value(VoiceMode::Mono);
+        });
+        let change: &[(u32, NoteAction)] = &[(0, NoteAction::On(55))];
+        mono.play_stereo(4_000, &[(0, NoteAction::On(48))]);
+        let gains: Vec<f32> = (0..40)
+            .map(|i| {
+                mono.play_stereo(16, if i == 0 { change } else { NONE });
+                mono.carrier.note_gains()[0]
+            })
+            .collect();
+        assert!(gains.iter().copied().fold(1.0f32, f32::min) < 0.1, "mono did not restart: {gains:?}");
+        assert_eq!(mono.carrier.note_keys(), [55]);
+
+        let mut legato = Player::new(SR, |p| {
+            full(p);
+            p.voice_mode.set_value(VoiceMode::Legato);
+        });
+        legato.play_stereo(4_000, &[(0, NoteAction::On(48))]);
+        let gains: Vec<f32> = (0..40)
+            .map(|i| {
+                legato.play_stereo(16, if i == 0 { change } else { NONE });
+                legato.carrier.note_gains()[0]
+            })
+            .collect();
+        assert!(gains.iter().all(|&g| g == 1.0), "legato dipped: {gains:?}");
+        assert_eq!(legato.carrier.note_keys(), [55]);
     }
 }

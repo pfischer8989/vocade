@@ -109,7 +109,7 @@ Note names count middle C (MIDI note 60) as C4. Voice Mode is in the table from 
 
 ### The character section (Phase 2)
 
-The character block, proposed with the Phase 2 character pull request for Paul to approve; once merged it is part of the saved-project contract like the table above. Every default leaves the sound exactly as it was before the character section. Unison and glide join the carrier block with the next Phase 2 pull request.
+The character block, proposed with the Phase 2 character pull request for Paul to approve; once merged it is part of the saved-project contract like the table above. Every default leaves the sound exactly as it was before the character section.
 
 | ID | Name | Section | Range | Default | Unit |
 |---|---|---|---|---|---|
@@ -128,6 +128,24 @@ The character block, proposed with the Phase 2 character pull request for Paul t
 - **Low Emphasis:** a low shelf at 150 Hz after Dark Tone, lifting the lows by up to 12 dB.
 
 Each control glides over about 10 ms, so moving it never clicks.
+
+### The carrier's unison and glide (Phase 2)
+
+Four carrier parameters, proposed with the Phase 2 carrier pull request for Paul to approve; once merged they are part of the saved-project contract like the table above. At their defaults (Unison 1, Glide 0) the carrier sounds exactly as it did before them, sample for sample.
+
+| ID | Name | Section | Range | Default | Unit |
+|---|---|---|---|---|---|
+| 210 | Unison | Carrier | 1 to 7, whole copies | 1 | |
+| 211 | Detune | Carrier | 0 to 100, linear (100 % puts the outermost copies 50 cents either side of the note) | 25 | % |
+| 212 | Spread | Carrier | 0 to 100, linear (100 % puts the outermost copies hard left and right) | 100 | % |
+| 213 | Glide | Carrier | 0 to 1000, skewed (factor 0.5: the knob's middle is 250 ms) | 0 (off) | ms |
+
+- **Unison:** every voice (each note, and robot mode's) plays this many copies of its oscillators, each with its own saw, pulse, sub and noise. The copies are evenly spaced in pitch and in the stereo field, the first ones nearest the middle, so adding copies adds them at the edges. Each copy is placed with a constant-power pan whose middle is full level on both sides, and the copies share the voice's level by power (each at 1/√n), so the loudness stays about the same as copies are added. The copies start each note at fixed, uneven points in their cycle, chosen so they do not add up in step (much louder) or cancel when a note starts. One copy is the carrier as it was: in the centre, on the note's pitch.
+- **Detune:** how far apart the copies are tuned; no effect at Unison 1.
+- **Spread:** how wide the copies are spread; at 0 % every copy is in the centre, and the carrier is the same on both sides. No effect at Unison 1.
+- **Glide:** a new note slides from the pitch before it, evenly in pitch, and lands on its own pitch after the set time. Mono glides every new note from the last one played (after a gap too), from when the voice restarts on it; Legato glides only while notes overlap, so a note played after a gap starts on its pitch. Poly notes, and robot mode, start on their pitch: in Poly a note takes whichever voice is free, so there is no "note before" to glide from that a player could follow.
+
+A copy that Unison adds or removes fades in or out, and the copies' places in the stereo field glide over about 10 ms, so moving any of these never clicks; Detune moves the copies' pitch without a jump in their phase.
 
 ## Roadmap
 

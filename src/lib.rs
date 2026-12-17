@@ -15,8 +15,9 @@
 //!   the built-in carrier when it is Built-in, never a blend of the two;
 //! - the built-in carrier (`src/carrier.rs`) blends a band-limited saw,
 //!   pulse and noise with a sub an octave down, plays up to eight notes from
-//!   the note input (Poly, Mono or Legato), and in robot mode holds Robot
-//!   Pitch while no note is held;
+//!   the note input (Poly, Mono or Legato), each as 1 to 7 detuned unison
+//!   copies spread across the stereo field, glides between notes in Mono and
+//!   Legato, and in robot mode holds Robot Pitch while no note is held;
 //! - the unvoiced pass-through mixes the voice's own s, t and sh sounds into
 //!   the vocoded signal, then Drive saturates it and Dark Tone and Low
 //!   Emphasis shape it (`src/character.rs`);
@@ -627,14 +628,26 @@ mod tests {
     /// with the sidechain carrier at the defaults and at the most bands with
     /// the fastest envelopes; with the built-in carrier in robot mode at the
     /// defaults; with eight notes on the built-in carrier, every level at
-    /// full, the most bands, the fastest envelopes and +12 dB out; and with
+    /// full, the most bands, the fastest envelopes and +12 dB out, with one
+    /// copy of each note and at full unison, detune and spread; and with
     /// every character stage on, hard and part way, on both carriers. The
     /// character cases run on a voice of tones and noise, so the unvoiced
     /// path opens.
     #[test]
     fn output_is_finite_and_bounded_at_every_rate_and_block_size() {
+        fn harsh_chord(p: &VocadeParams) {
+            p.bands.set_value(BandCount::ThirtyTwo);
+            p.attack.set_value(0.5);
+            p.release.set_value(5.0);
+            p.output_level.set_value(12.0);
+            for level in [&p.saw_level, &p.pulse_level, &p.noise_level, &p.sub_level] {
+                level.set_value(100.0);
+            }
+            p.pulse_width.set_value(5.0);
+            p.sub_shape.set_value(SubShape::Square);
+        }
         let chord: Vec<(usize, MidiMessage)> = (0..8).map(|i| (100 * i, MidiMessage::note_on(0, 36 + 7 * i as u8, 100))).collect();
-        let settings: [(&str, fn(&VocadeParams), &[(usize, MidiMessage)]); 8] = [
+        let settings: [(&str, fn(&VocadeParams), &[(usize, MidiMessage)]); 9] = [
             ("sidechain", sidechain_carrier, &[]),
             (
                 "sidechain, harsh",
@@ -648,18 +661,14 @@ mod tests {
                 &[],
             ),
             ("robot", |_| {}, &[]),
+            ("eight notes, harsh", harsh_chord, chord.as_slice()),
             (
-                "eight notes, harsh",
+                "eight notes at full unison, harsh",
                 |p| {
-                    p.bands.set_value(BandCount::ThirtyTwo);
-                    p.attack.set_value(0.5);
-                    p.release.set_value(5.0);
-                    p.output_level.set_value(12.0);
-                    for level in [&p.saw_level, &p.pulse_level, &p.noise_level, &p.sub_level] {
-                        level.set_value(100.0);
-                    }
-                    p.pulse_width.set_value(5.0);
-                    p.sub_shape.set_value(SubShape::Square);
+                    harsh_chord(p);
+                    p.unison.set_value(7);
+                    p.detune.set_value(100.0);
+                    p.spread.set_value(100.0);
                 },
                 chord.as_slice(),
             ),
@@ -843,7 +852,7 @@ mod tests {
     /// `process` makes no heap allocation, with the sidechain connected,
     /// through a band-count change (one of them while frozen), moves of every
     /// parameter it reads, and notes on the built-in carrier in every Voice
-    /// Mode, past eight at once.
+    /// Mode, past eight at once, at full unison and gliding.
     #[test]
     fn process_does_not_allocate() {
         const LEN: usize = 10_000;
@@ -890,6 +899,10 @@ mod tests {
             params.noise_level.set_value(60.0);
             params.sub_level.set_value(90.0);
             params.sub_shape.set_value(SubShape::Square);
+            params.unison.set_value(7);
+            params.detune.set_value(80.0);
+            params.spread.set_value(40.0);
+            params.glide.set_value(50.0);
             statuses[3] = Vocade::process(&mut state, &params, &mut buffer, chord);
             params.voice_mode.set_value(VoiceMode::Legato);
             params.robot_pitch.set_value(60);
@@ -898,6 +911,8 @@ mod tests {
             params.drive.set_value(60.0);
             params.dark_tone.set_value(40.0);
             params.low_emphasis.set_value(9.0);
+            params.unison.set_value(3);
+            params.glide.set_value(400.0);
             statuses[4] = Vocade::process(&mut state, &params, &mut buffer, chord);
             params.freeze.set_value(true);
             params.bands.set_value(BandCount::TwentyFour);
@@ -928,6 +943,10 @@ mod tests {
             p.sub_shape.set_value(SubShape::Square);
             p.robot_pitch.set_value(41);
             p.voice_mode.set_value(VoiceMode::Legato);
+            p.unison.set_value(5);
+            p.detune.set_value(60.0);
+            p.spread.set_value(70.0);
+            p.glide.set_value(120.0);
         };
         let saved = VocadeParams::default();
         setup(&saved);
@@ -1393,12 +1412,12 @@ mod tests {
         report_cpu("sidechain carrier at 32 bands, every stage on", percent, &SIDECHAIN_CPU_BUDGET);
     }
 
-    /// Times the heaviest built-in patch there is so far: the most bands,
-    /// eight held notes with every oscillator of the blend sounding (a
-    /// square sub), and every stage on, as in the sidechain case. Unison
-    /// comes with the next part of Phase 2, so each note is one voice (unison
-    /// 1) for now. Prints the share of one core it takes to CI's log; only
-    /// the release build in CI fails, past [`HEAVIEST_CPU_BUDGET`]'s limit.
+    /// Times the heaviest built-in patch: the most bands, eight held notes at
+    /// full unison (seven copies each, 56 in all) with every oscillator of
+    /// the blend sounding (a square sub), full Detune and Spread, and every
+    /// stage on, as in the sidechain case. It prints the share of one core
+    /// it takes to CI's log; as with the other cases, only the release build
+    /// in CI fails, past [`HEAVIEST_CPU_BUDGET`]'s limit.
     #[test]
     fn heaviest_built_in_patch_fits_the_cpu_budget() {
         let percent = cpu_percent(
@@ -1409,22 +1428,26 @@ mod tests {
                 }
                 p.pulse_width.set_value(30.0);
                 p.sub_shape.set_value(SubShape::Square);
+                p.unison.set_value(7);
+                p.detune.set_value(100.0);
+                p.spread.set_value(100.0);
+                p.glide.set_value(100.0);
             },
             freeze,
             &[36, 43, 48, 55, 60, 64, 67, 72],
         );
         report_cpu(
-            "heaviest built-in patch, 32 bands, eight notes (unison 1 until unison lands), every stage on",
+            "heaviest built-in patch, 32 bands, eight notes at full unison (7 copies each), every stage on",
             percent,
             &HEAVIEST_CPU_BUDGET,
         );
     }
 
     /// Times the default patch (16 bands, the built-in carrier with its
-    /// default blend of saw, noise and sine sub, every character stage at
-    /// rest) playing one held note, C3, and prints the share of one core it
-    /// takes to CI's log. Unison comes later in Phase 2. As with the
-    /// sidechain case, only the release build in CI fails, past
+    /// default blend of saw, noise and sine sub, one copy of each note, every
+    /// character stage at rest) playing one held note, C3, and prints the
+    /// share of one core it takes to CI's log. As with the sidechain case,
+    /// only the release build in CI fails, past
     /// [`DEFAULT_PATCH_CPU_BUDGET`]'s limit.
     #[test]
     fn default_patch_fits_the_cpu_budget() {
