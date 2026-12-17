@@ -296,6 +296,7 @@ impl Vocoder {
         self.fade = 1.0;
         self.fade_step = (1.0 / (BAND_FADE_SECONDS * self.sample_rate).max(1.0)) as f32;
         self.attack_ms = f64::NAN;
+        self.release_ms = f64::NAN;
         self.set_times(attack_ms, release_ms);
     }
 
@@ -486,6 +487,42 @@ mod tests {
         assert!(!vocoder.is_crossfading(), "still fading after 62 ms");
         vocoder.set_bands(8);
         assert_eq!(vocoder.bands(), 8);
+    }
+
+    /// How far band 8 of 16's envelope has fallen, as a share of its level
+    /// when a sine at that band's centre stops, `release_ms` milliseconds
+    /// into the silence after it.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn release_share(vocoder: &mut Vocoder, sample_rate: f64, release_ms: f64) -> f32 {
+        let freq = band_centre_hz(8, 16);
+        let burst: Vec<f32> =
+            (0..(0.2 * sample_rate) as usize).map(|i| (0.5 * (2.0 * PI * freq * i as f64 / sample_rate).sin()) as f32).collect();
+        let tail = vec![0.0f32; (release_ms * 0.001 * sample_rate).round() as usize];
+        let mut run = |voice: &[f32]| {
+            let silence = vec![0.0f32; voice.len()];
+            let (mut l, mut r) = (vec![0.0; voice.len()], vec![0.0; voice.len()]);
+            vocoder.process(voice, [&silence, &silence], [&mut l, &mut r]);
+            vocoder.banks[vocoder.live].envelope[8]
+        };
+        let start = run(&burst);
+        assert!(start > 0.2, "band 8 barely moved ({start})");
+        run(&tail) / start
+    }
+
+    /// A one-pole follower falls to 1/e of its level in its time constant,
+    /// so the envelope falls to about 37 % in Release ms, both from new and
+    /// after a reset at another sample rate.
+    #[test]
+    fn the_envelope_falls_to_about_a_third_in_the_release_time() {
+        let mut vocoder = Vocoder::new(48_000.0, 16, 3.0, 40.0);
+        let share = release_share(&mut vocoder, 48_000.0, 40.0);
+        assert!((0.3..0.45).contains(&share), "new at 48 kHz: {share}");
+        vocoder.reset(96_000.0, 16, 3.0, 40.0);
+        let share = release_share(&mut vocoder, 96_000.0, 40.0);
+        assert!((0.3..0.45).contains(&share), "reset to 96 kHz: {share}");
+        vocoder.reset(44_100.0, 16, 3.0, 120.0);
+        let share = release_share(&mut vocoder, 44_100.0, 120.0);
+        assert!((0.3..0.45).contains(&share), "reset to 44.1 kHz, 120 ms: {share}");
     }
 
     #[test]
