@@ -29,6 +29,10 @@ character controls leave the sound as it was. The editor window is a
 placeholder until the faceplate pull request, which waits for Paul's visual
 sign-off.
 
+Six factory presets (`src/presets.rs`) show up in the host's preset browser:
+Robot Voice, Low Machine, Frozen Drone, Driven Voice, Wide Choir and
+Sidechain Voice. The plan lists what each one is.
+
 ## Building
 
 Vocade depends on AURA by relative path, so check AURA out next to this

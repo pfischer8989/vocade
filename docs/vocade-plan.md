@@ -147,6 +147,21 @@ Four carrier parameters, proposed with the Phase 2 carrier pull request for Paul
 
 A copy that Unison adds or removes fades in or out, and the copies' places in the stereo field glide over about 10 ms, so moving any of these never clicks; Detune moves the copies' pitch without a jump in their phase.
 
+## Factory presets (Phase 3)
+
+Six dark robotic presets, made fresh here from the parameters above, in `src/presets.rs`. They show up in the host's preset browser as Vocade's factory presets (CLAP preset discovery) and load by their keys. Each one sets every parameter, so it sounds the same whatever was playing before it. The names are the factory's, for Paul to rename: a host finds a preset again by its key, so a rename changes only the name.
+
+| Name | Key | What it is |
+|---|---|---|
+| Robot Voice | `robot-voice` | The default robot voice (16 bands, saw with a little noise and a sine sub, robot mode on C2), with Unvoiced at 35 % and a little Dark Tone. |
+| Low Machine | `low-machine` | 12 bands, a saw and narrow pulse over a square sub, robot mode on A1, Formant −5 st, a little Drive, Dark Tone 45 % and +6 dB Low Emphasis. Mono, with a 60 ms glide. |
+| Frozen Drone | `frozen-drone` | Freeze on: it holds the first sound it hears as a sustained machine vowel, on five detuned copies of C2 at 24 bands, with Drive 70 %, Dark Tone 45 % and +6 dB Low Emphasis. |
+| Driven Voice | `driven-voice` | 8 bands with fast envelopes, a narrow pulse and saw with noise over a square sub, Formant +2 st, Unvoiced 50 %, Drive 65 % and Dark Tone 35 %. |
+| Wide Choir | `wide-choir` | 32 bands, seven copies of every note at 45 % Detune spread hard left and right, Formant −3 st, a softened top. Poly, for chords. |
+| Sidechain Voice | `sidechain-voice` | Carrier on Sidechain: the voice printed on another track, at 24 bands with quick envelopes, Unvoiced 45 %, a little Drive and Dark Tone. |
+
+None of them clips on a voice at a typical level (peaking near −5 dBFS) with a single held note or robot mode, at Output Level 0 dB: a test plays each one and prints its peak to the CI log.
+
 ## Roadmap
 
 ### Phase 0: scaffold (done)
@@ -197,7 +212,7 @@ Done when: Paul signs off the faceplate, and the presets load from the host's br
 
 - **CPU budgets:** are the proposed budgets in vision.md acceptable?
 - **Faceplate size:** what size should the faceplate be?
-- **Presets:** about six dark robotic factory presets, named by the factory for you to rename later?
+- **Presets:** the six factory presets above are named by the factory: which names would you like instead?
 
 ## Sources
 
