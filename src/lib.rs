@@ -111,7 +111,9 @@ impl Scratch {
 }
 
 /// A value that follows its target with a one-pole glide, and lands on it
-/// exactly once it is within [`GLIDE_SNAP`] of it.
+/// exactly once it is within [`GLIDE_SNAP`] of it, or once a step no longer
+/// moves it (far from zero, as at a 12 st formant shift, a step can round
+/// away to nothing well before [`GLIDE_SNAP`]).
 #[derive(Clone, Copy)]
 pub(crate) struct Glide {
     value: f32,
@@ -127,9 +129,10 @@ impl Glide {
     }
 
     #[inline]
+    #[allow(clippy::float_cmp)]
     pub(crate) fn next(&mut self, target: f32) -> f32 {
         let next = self.value + self.coef * (target - self.value);
-        self.value = if (target - next).abs() <= GLIDE_SNAP { target } else { next };
+        self.value = if next == self.value || (target - next).abs() <= GLIDE_SNAP { target } else { next };
         self.value
     }
 }
