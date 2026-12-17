@@ -211,7 +211,7 @@ Done when: Paul signs off the faceplate, and the presets load from the host's br
 ## Questions still open for Paul
 
 - **CPU budgets:** are the proposed budgets in vision.md acceptable?
-- **Faceplate size:** what size should the faceplate be?
+- **Faceplate size:** the faceplate pull request proposes one fixed size, 1000 × 620 logical pixels. Is that right?
 - **Presets:** the six factory presets above are named by the factory: which names would you like instead?
 
 ## Sources

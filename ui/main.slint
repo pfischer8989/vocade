@@ -1,38 +1,431 @@
-// Vocade's editor window: a PLACEHOLDER, not the faceplate.
+// Vocade's faceplate: black, with emerald green LEDs and accents.
 //
-// The faceplate (black, with emerald green LEDs and accents) comes
-// in its own pull request and waits for Paul's visual sign-off before
-// it merges (vision.md, "Escalate to Paul"). Until then this plain window
-// keeps the build (build.rs) and CI's faceplate render job working. The
-// plugin does not open it yet.
+// One fixed size, 1000 x 620 logical pixels. Along the top, the band meter
+// (the vocoder's bands, live) and the analysis section; below, the carrier,
+// the character section and the output.
+//
+// Every control names its parameter by ID (`param: 201`); src/editor.rs
+// fills Plate from the parameters and meters once a frame and sends the
+// controls' edits to the host. The properties below show Plate to the
+// plugin and to the render tool (tools/render-faceplate.sh), which loads
+// each state in tools/faceplate/.
 
 import "NotoSans-Regular.ttf";
+import "NotoSans-Bold.ttf";
+import "JetBrainsMono-Regular.ttf";
+
+import { Plate, Look } from "plate.slint";
+import { BandMeter, Choice, Knob, Led, LevelMeter, Panel, Toggle } from "controls.slint";
 
 export component AppWindow inherits Window {
-    in property <string> note: "PLACEHOLDER — THE FACEPLATE AWAITS PAUL'S SIGN-OFF";
+    in-out property norm <=> Plate.norm;
+    in-out property text <=> Plate.text;
+    in-out property band-count <=> Plate.band-count;
+    in-out property band-levels <=> Plate.band-levels;
+    in-out property out-left <=> Plate.out-left;
+    in-out property out-right <=> Plate.out-right;
 
-    preferred-width: 640px;
-    preferred-height: 360px;
+    callback begin-edit <=> Plate.begin-edit;
+    callback set-edit <=> Plate.set-edit;
+    callback end-edit <=> Plate.end-edit;
+    callback reset-param <=> Plate.reset-param;
+
+    width: 1000px;
+    height: 620px;
     title: "Vocade";
-    background: #111111;
+    background: Look.body;
     default-font-family: "Noto Sans";
 
-    VerticalLayout {
-        alignment: center;
-        spacing: 12px;
+    // What fades which controls: each fades while it has no effect.
+    property <bool> sidechain: Plate.norm-of(200) > 0.5;
+    property <bool> robot: Plate.norm-of(207) > 0.5;
+    property <bool> unison: Plate.norm-of(210) > 0.001;
+    property <bool> poly: Plate.norm-of(209) < 0.25;
+    property <bool> frozen: Plate.norm-of(302) > 0.5;
 
-        Text {
-            text: "VOCADE";
-            color: #c8c8c8;
-            font-size: 32px;
-            horizontal-alignment: center;
+    // --- The name plate ------------------------------------------------------
+
+    Led {
+        x: 20px;
+        y: 22px;
+        size: 10px;
+        on: true;
+    }
+
+    Text {
+        x: 40px;
+        y: 10px;
+        height: 34px;
+        vertical-alignment: center;
+        text: "VOCADE";
+        font-size: 24px;
+        font-weight: 700;
+        letter-spacing: 8px;
+        color: Look.emerald;
+    }
+
+    Text {
+        x: 214px;
+        y: 10px;
+        height: 34px;
+        vertical-alignment: center;
+        text: "DARK ROBOTIC VOCODER";
+        font-size: 10px;
+        letter-spacing: 3px;
+        color: Look.faint;
+    }
+
+    Text {
+        x: root.width - 214px;
+        y: 10px;
+        width: 200px;
+        height: 34px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        text: "cListen4";
+        font-size: 11px;
+        letter-spacing: 2px;
+        color: Look.faint;
+    }
+
+    Rectangle {
+        x: 14px;
+        y: 52px;
+        width: root.width - 28px;
+        height: 1px;
+        background: @linear-gradient(90deg, #19d38a00 0%, #19d38a 50%, #19d38a00 100%);
+    }
+
+    // --- The voice's bands ---------------------------------------------------
+
+    Panel {
+        x: 14px;
+        y: 62px;
+        width: 774px;
+        height: 200px;
+        title: "VOICE BANDS";
+
+        if root.frozen: Led {
+            x: 538px;
+            y: 12px;
+            on: true;
+        }
+
+        if root.frozen: Text {
+            x: 550px;
+            y: 5px;
+            height: 20px;
+            vertical-alignment: center;
+            text: "FROZEN";
+            font-size: Look.label-size;
+            font-weight: 700;
+            letter-spacing: 2px;
+            color: Look.emerald-bright;
         }
 
         Text {
-            text: root.note;
-            color: #7a7a7a;
-            font-size: 12px;
-            horizontal-alignment: center;
+            x: 602px;
+            y: 5px;
+            width: 160px;
+            height: 20px;
+            horizontal-alignment: right;
+            vertical-alignment: center;
+            text: Plate.band-count + " BANDS";
+            font-family: "JetBrains Mono";
+            font-size: Look.value-size;
+            color: Look.value;
+        }
+
+        BandMeter {
+            x: 12px;
+            y: 38px;
+            width: 750px;
+            height: 136px;
+        }
+
+        // Where 80 Hz, 250 Hz, 1 kHz, 4 kHz and 12 kHz fall under the
+        // columns: the bands split 80 Hz to 12 kHz evenly on a log scale,
+        // so a frequency sits ln(f / 80) / ln(150) of the way across.
+        for mark in [
+            { at: 0.0, name: "80 Hz" },
+            { at: 0.2274, name: "250" },
+            { at: 0.5041, name: "1k" },
+            { at: 0.7808, name: "4k" },
+            { at: 1.0, name: "12 kHz" }
+        ]: Text {
+            x: 20px + 734px * mark.at - 30px;
+            y: 178px;
+            width: 60px;
+            height: 14px;
+            horizontal-alignment: mark.at == 0 ? TextHorizontalAlignment.left : (mark.at == 1 ? TextHorizontalAlignment.right : TextHorizontalAlignment.center);
+            text: mark.name;
+            font-family: "JetBrains Mono";
+            font-size: 9px;
+            color: Look.faint;
+        }
+    }
+
+    // --- Analysis --------------------------------------------------------------
+
+    Panel {
+        x: 798px;
+        y: 62px;
+        width: 188px;
+        height: 200px;
+        title: "ANALYSIS";
+
+        Choice {
+            x: 12px;
+            y: 38px;
+            width: 164px;
+            height: 44px;
+            param: 100;
+            label: "BANDS";
+            options: ["8", "12", "16", "24", "32"];
+            side-by-side: true;
+        }
+
+        Knob {
+            x: 10px;
+            y: 100px;
+            param: 101;
+            label: "ATTACK";
+        }
+
+        Knob {
+            x: 94px;
+            y: 100px;
+            param: 102;
+            label: "RELEASE";
+        }
+    }
+
+    // --- The carrier -----------------------------------------------------------
+
+    Panel {
+        x: 14px;
+        y: 272px;
+        width: 484px;
+        height: 334px;
+        title: "CARRIER";
+
+        // Where the carrier comes from, and the built-in carrier's blend.
+        Choice {
+            x: 12px;
+            y: 38px;
+            param: 200;
+            label: "SOURCE";
+            options: ["BUILT-IN", "SIDECHAIN"];
+        }
+
+        Knob {
+            x: 104px;
+            y: 38px;
+            param: 201;
+            label: "SAW";
+            dim: root.sidechain;
+        }
+
+        Knob {
+            x: 196px;
+            y: 38px;
+            param: 202;
+            label: "PULSE";
+            dim: root.sidechain;
+        }
+
+        Knob {
+            x: 288px;
+            y: 38px;
+            param: 203;
+            label: "WIDTH";
+            dim: root.sidechain || Plate.norm-of(202) == 0;
+        }
+
+        Knob {
+            x: 380px;
+            y: 38px;
+            param: 204;
+            label: "NOISE";
+            dim: root.sidechain;
+        }
+
+        // The sub, and robot mode.
+        Knob {
+            x: 12px;
+            y: 136px;
+            param: 205;
+            label: "SUB";
+            dim: root.sidechain;
+        }
+
+        Choice {
+            x: 104px;
+            y: 136px;
+            param: 206;
+            label: "SUB SHAPE";
+            options: ["SINE", "SQUARE"];
+            dim: root.sidechain || Plate.norm-of(205) == 0;
+        }
+
+        Rectangle {
+            x: 241px;
+            y: 146px;
+            width: 1px;
+            height: 72px;
+            background: Look.panel-edge;
+        }
+
+        Toggle {
+            x: 288px;
+            y: 136px;
+            param: 207;
+            label: "ROBOT";
+            dim: root.sidechain;
+        }
+
+        Knob {
+            x: 380px;
+            y: 136px;
+            param: 208;
+            label: "ROBOT PITCH";
+            steps: 49;
+            dim: root.sidechain || !root.robot;
+        }
+
+        // How notes are played.
+        Choice {
+            x: 12px;
+            y: 234px;
+            param: 209;
+            label: "VOICES";
+            options: ["POLY", "MONO", "LEGATO"];
+            dim: root.sidechain;
+        }
+
+        Knob {
+            x: 104px;
+            y: 234px;
+            param: 210;
+            label: "UNISON";
+            steps: 7;
+            dim: root.sidechain;
+        }
+
+        Knob {
+            x: 196px;
+            y: 234px;
+            param: 211;
+            label: "DETUNE";
+            dim: root.sidechain || !root.unison;
+        }
+
+        Knob {
+            x: 288px;
+            y: 234px;
+            param: 212;
+            label: "SPREAD";
+            dim: root.sidechain || !root.unison;
+        }
+
+        Knob {
+            x: 380px;
+            y: 234px;
+            param: 213;
+            label: "GLIDE";
+            dim: root.sidechain || root.poly;
+        }
+    }
+
+    // --- Character -------------------------------------------------------------
+
+    Panel {
+        x: 508px;
+        y: 272px;
+        width: 280px;
+        height: 334px;
+        title: "CHARACTER";
+
+        Knob {
+            x: 12px;
+            y: 56px;
+            param: 300;
+            label: "FORMANT";
+            bipolar: true;
+        }
+
+        Knob {
+            x: 100px;
+            y: 56px;
+            param: 301;
+            label: "UNVOICED";
+        }
+
+        Toggle {
+            x: 188px;
+            y: 56px;
+            param: 302;
+            label: "FREEZE";
+        }
+
+        Rectangle {
+            x: 24px;
+            y: 172px;
+            width: 232px;
+            height: 1px;
+            background: Look.panel-edge;
+        }
+
+        Knob {
+            x: 12px;
+            y: 190px;
+            param: 303;
+            label: "DRIVE";
+        }
+
+        Knob {
+            x: 100px;
+            y: 190px;
+            param: 304;
+            label: "DARK TONE";
+        }
+
+        Knob {
+            x: 188px;
+            y: 190px;
+            param: 305;
+            label: "LOW EMPHASIS";
+        }
+    }
+
+    // --- Output ----------------------------------------------------------------
+
+    Panel {
+        x: 798px;
+        y: 272px;
+        width: 188px;
+        height: 334px;
+        title: "OUTPUT";
+
+        Knob {
+            x: 6px;
+            y: 56px;
+            param: 900;
+            label: "DRY/WET";
+        }
+
+        Knob {
+            x: 6px;
+            y: 190px;
+            param: 901;
+            label: "OUTPUT";
+        }
+
+        LevelMeter {
+            x: 96px;
+            y: 40px;
+            width: 80px;
+            height: 282px;
         }
     }
 }

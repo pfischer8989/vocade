@@ -1,0 +1,467 @@
+// The faceplate's controls and meters, drawn fresh for Vocade.
+//
+// Every control names the parameter it moves by its ID (`param`), reads its
+// position and text from Plate, and moves it through Plate's edit
+// callbacks. A control's `dim` fades it while it has no effect on the sound
+// (it still works).
+
+import { Plate, Look } from "plate.slint";
+
+// A round LED, lit or off.
+export component Led inherits Rectangle {
+    in property <bool> on;
+    in property <length> size: 6px;
+
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: on ? Look.emerald-bright : Look.led-off;
+    border-width: 1px;
+    border-color: on ? Look.emerald : #000000;
+    drop-shadow-blur: on ? size : 0px;
+    drop-shadow-color: on ? Look.emerald-glow : transparent;
+}
+
+// A section of the faceplate: a dark panel with its title and an LED.
+export component Panel inherits Rectangle {
+    in property <string> title;
+    in property <bool> lit: true;
+
+    background: Look.panel;
+    border-radius: 6px;
+    border-width: 1px;
+    border-color: Look.panel-edge;
+
+    Led {
+        x: 12px;
+        y: 12px;
+        on: root.lit;
+    }
+
+    Text {
+        x: 24px;
+        y: 5px;
+        height: 20px;
+        vertical-alignment: center;
+        text: root.title;
+        font-size: Look.title-size;
+        font-weight: 700;
+        letter-spacing: 2px;
+        color: Look.title;
+    }
+
+    Rectangle {
+        x: 12px;
+        y: 29px;
+        width: parent.width - 24px;
+        height: 1px;
+        background: Look.panel-edge;
+    }
+
+    @children
+}
+
+// A control's name, above it.
+component Label inherits Text {
+    height: 14px;
+    horizontal-alignment: center;
+    vertical-alignment: center;
+    font-size: Look.label-size;
+    letter-spacing: 1px;
+    color: Look.label;
+}
+
+// A rotary knob in a ring of LEDs. Drag up or down, or turn the mouse
+// wheel, to move it; double-click puts it back to its default.
+export component Knob inherits Rectangle {
+    in property <int> param;
+    in property <string> label;
+    // The LEDs light from the middle (for a parameter whose rest is in the
+    // middle of its range) instead of from the left.
+    in property <bool> bipolar;
+    // How many positions a stepped parameter has; 0 for a smooth one.
+    in property <int> steps;
+    in property <bool> dim;
+
+    width: 84px;
+    height: 92px;
+    opacity: dim ? 0.38 : 1.0;
+
+    property <float> norm: Plate.norm-of(param);
+    property <angle> pointer: (135 + 270 * norm) * 1deg;
+    property <float> wheel-step: steps > 1 ? 1 / (steps - 1) : 0.02;
+    property <length> cx: width / 2;
+    property <length> cy: 48px;
+    property <length> ring: 30px;
+    property <length> dial: 44px;
+
+    Label {
+        y: 0px;
+        width: root.width;
+        text: root.label;
+    }
+
+    // The ring: 21 LEDs over three quarters of a turn.
+    for i in 21: Rectangle {
+        property <float> at: i / 20;
+        property <angle> a: (135 + 270 * at) * 1deg;
+        property <bool> lit: root.bipolar
+            ? at >= min(root.norm, 0.5) - 0.025 && at <= max(root.norm, 0.5) + 0.025
+            : root.norm > 0.001 && at <= root.norm + 0.025;
+        x: root.cx + root.ring * cos(a) - 2px;
+        y: root.cy + root.ring * sin(a) - 2px;
+        width: 4px;
+        height: 4px;
+        border-radius: 2px;
+        background: lit ? Look.emerald : Look.led-off;
+    }
+
+    // The knob's body.
+    Rectangle {
+        x: root.cx - root.dial / 2;
+        y: root.cy - root.dial / 2;
+        width: root.dial;
+        height: root.dial;
+        border-radius: root.dial / 2;
+        background: @linear-gradient(180deg, #232b28 0%, #0c0f0e 100%);
+        border-width: 1px;
+        border-color: touch.has-hover || touch.pressed ? Look.emerald-deep : Look.knob-edge;
+        drop-shadow-blur: 6px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: #000000c0;
+    }
+
+    // Its pointer: a lit dot on the body, at the knob's position.
+    Rectangle {
+        x: root.cx + 13px * cos(root.pointer) - 3px;
+        y: root.cy + 13px * sin(root.pointer) - 3px;
+        width: 6px;
+        height: 6px;
+        border-radius: 3px;
+        background: Look.emerald-bright;
+        drop-shadow-blur: 4px;
+        drop-shadow-color: Look.emerald-glow;
+    }
+
+    Text {
+        y: 76px;
+        width: root.width;
+        height: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: Plate.text-of(root.param);
+        font-family: "JetBrains Mono";
+        font-size: Look.value-size;
+        color: Look.value;
+    }
+
+    touch := TouchArea {
+        x: root.cx - root.ring - 6px;
+        y: root.cy - root.ring - 6px;
+        width: 2 * root.ring + 12px;
+        height: 2 * root.ring + 12px;
+        mouse-cursor: ns-resize;
+
+        property <float> start;
+        property <bool> dragging;
+
+        pointer-event(event) => {
+            if (event.kind == PointerEventKind.down && event.button == PointerEventButton.left) {
+                self.start = root.norm;
+                self.dragging = true;
+                Plate.begin-edit(root.param);
+            } else if ((event.kind == PointerEventKind.up || event.kind == PointerEventKind.cancel) && self.dragging) {
+                self.dragging = false;
+                Plate.end-edit(root.param);
+            }
+        }
+
+        moved => {
+            if (self.dragging) {
+                Plate.set-edit(root.param, clamp(self.start + (self.pressed-y - self.mouse-y) / 200px, 0, 1));
+            }
+        }
+
+        double-clicked => {
+            Plate.reset-param(root.param);
+        }
+
+        scroll-event(event) => {
+            if (event.delta-y == 0px) {
+                return EventResult.reject;
+            }
+            Plate.set-once(root.param, clamp(root.norm + (event.delta-y > 0px ? 1 : -1) * root.wheel-step, 0, 1));
+            EventResult.accept
+        }
+    }
+}
+
+// One option of a choice: an LED and its name, or (compact) its name alone.
+component Option inherits Rectangle {
+    in property <string> caption;
+    in property <bool> on;
+    in property <bool> compact;
+    callback clicked;
+
+    height: 20px;
+    border-radius: 3px;
+    background: on ? #0d2219 : #070a09;
+    border-width: 1px;
+    border-color: on ? Look.emerald-deep : (touch.has-hover ? Look.knob-edge : Look.well-edge);
+
+    if !root.compact: Led {
+        x: 7px;
+        y: (root.height - 6px) / 2;
+        on: root.on;
+    }
+
+    Text {
+        x: root.compact ? 0px : 18px;
+        width: root.compact ? root.width : root.width - 20px;
+        height: root.height;
+        horizontal-alignment: root.compact ? TextHorizontalAlignment.center : TextHorizontalAlignment.left;
+        vertical-alignment: center;
+        text: root.caption;
+        font-size: Look.label-size;
+        font-weight: root.on ? 700 : 400;
+        color: root.on ? Look.emerald-bright : Look.label;
+        overflow: elide;
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// A choice between a few options, one under another (or side by side).
+// Click an option to choose it.
+export component Choice inherits Rectangle {
+    in property <int> param;
+    in property <string> label;
+    in property <[string]> options;
+    in property <bool> side-by-side;
+    in property <bool> dim;
+
+    width: 88px;
+    height: 92px;
+    opacity: dim ? 0.38 : 1.0;
+
+    property <int> count: options.length;
+    property <int> chosen: count > 1 ? round(Plate.norm-of(param) * (count - 1)) : 0;
+
+    // The position of option `i`.
+    pure function at(i: int) -> float {
+        return count > 1 ? i / (count - 1) : 0;
+    }
+
+    Label {
+        y: 0px;
+        width: root.width;
+        text: root.label;
+    }
+
+    if !root.side-by-side: VerticalLayout {
+        x: 4px;
+        y: 22px;
+        width: root.width - 8px;
+        height: root.height - 26px;
+        spacing: 4px;
+        alignment: start;
+
+        for option[i] in root.options: Option {
+            caption: option;
+            on: i == root.chosen;
+            clicked => {
+                Plate.set-once(root.param, root.at(i));
+            }
+        }
+    }
+
+    if root.side-by-side: HorizontalLayout {
+        x: 0px;
+        y: 20px;
+        width: root.width;
+        height: 22px;
+        spacing: 4px;
+
+        for option[i] in root.options: Option {
+            caption: option;
+            compact: true;
+            on: i == root.chosen;
+            clicked => {
+                Plate.set-once(root.param, root.at(i));
+            }
+        }
+    }
+}
+
+// An on/off switch: a square button with an LED in it.
+export component Toggle inherits Rectangle {
+    in property <int> param;
+    in property <string> label;
+    in property <bool> dim;
+
+    width: 84px;
+    height: 92px;
+    opacity: dim ? 0.38 : 1.0;
+
+    property <bool> on: Plate.norm-of(param) > 0.5;
+
+    Label {
+        y: 0px;
+        width: root.width;
+        text: root.label;
+    }
+
+    Rectangle {
+        x: (root.width - 44px) / 2;
+        y: 26px;
+        width: 44px;
+        height: 44px;
+        border-radius: 8px;
+        background: @linear-gradient(180deg, #1c2421 0%, #0a0d0c 100%);
+        border-width: 1px;
+        border-color: root.on || touch.has-hover ? Look.emerald-deep : Look.knob-edge;
+        drop-shadow-blur: 6px;
+        drop-shadow-offset-y: 2px;
+        drop-shadow-color: #000000c0;
+
+        Led {
+            x: (parent.width - 12px) / 2;
+            y: (parent.height - 12px) / 2;
+            size: 12px;
+            on: root.on;
+        }
+
+        touch := TouchArea {
+            clicked => {
+                Plate.set-once(root.param, root.on ? 0 : 1);
+            }
+        }
+    }
+
+    Text {
+        y: 76px;
+        width: root.width;
+        height: 14px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+        text: Plate.text-of(root.param);
+        font-family: "JetBrains Mono";
+        font-size: Look.value-size;
+        color: root.on ? Look.value : Look.faint;
+    }
+}
+
+// The band meter: one column of LED segments for each band the vocoder
+// plays, lowest band on the left, each lit up to the band's level.
+export component BandMeter inherits Rectangle {
+    background: Look.well;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Look.well-edge;
+
+    property <int> count: max(Plate.band-count, 1);
+    property <int> segments: 16;
+    property <length> pad: 8px;
+    property <length> gap: count > 24 ? 3px : 4px;
+    property <length> bar-width: (width - 2 * pad - (count - 1) * gap) / count;
+    property <length> segment: (height - 2 * pad - (segments - 1) * 2px) / segments;
+
+    for band in root.count: bar := Rectangle {
+        property <float> level: Plate.band-levels[band];
+        x: root.pad + band * (root.bar-width + root.gap);
+        y: root.pad;
+        width: root.bar-width;
+        height: root.height - 2 * root.pad;
+
+        // Segment `s` counts from the bottom.
+        for s in root.segments: Rectangle {
+            y: bar.height - (s + 1) * root.segment - s * 2px;
+            width: bar.width;
+            height: root.segment;
+            border-radius: 1px;
+            background: bar.level * root.segments > s
+                ? (s >= root.segments - 3 ? Look.emerald-bright : Look.emerald)
+                : Look.led-off;
+        }
+    }
+}
+
+// One channel of the output meter, from -60 dB at the bottom to +6 dB at
+// the top in 2 dB segments; the segments past 0 dB light red.
+component MeterColumn inherits Rectangle {
+    in property <float> level;
+
+    property <int> segments: 33;
+    property <length> segment: (height - (segments - 1) * 2px) / segments;
+
+    for s in root.segments: Rectangle {
+        y: root.height - (s + 1) * root.segment - s * 2px;
+        width: root.width;
+        height: root.segment;
+        border-radius: 1px;
+        background: root.level * root.segments > s
+            ? (s >= 30 ? Look.over : (s >= 27 ? Look.emerald-bright : Look.emerald))
+            : (s >= 30 ? #2a1212 : Look.led-off);
+    }
+}
+
+// The output meter: left and right, with a dB scale.
+export component LevelMeter inherits Rectangle {
+    background: Look.well;
+    border-radius: 4px;
+    border-width: 1px;
+    border-color: Look.well-edge;
+
+    property <length> pad: 8px;
+    property <length> top: pad;
+    property <length> span: height - 2 * pad - 14px;
+
+    // The height of `db` on the scale, from the top.
+    pure function mark(db: float) -> length {
+        return top + span * (1 - (db + 60) / 66);
+    }
+
+    for db in [6, 0, -6, -12, -24, -40, -60]: Text {
+        x: 4px;
+        y: root.mark(db) - 6px;
+        width: 22px;
+        height: 12px;
+        horizontal-alignment: right;
+        vertical-alignment: center;
+        text: db > 0 ? "+" + db : "" + db;
+        font-family: "JetBrains Mono";
+        font-size: 9px;
+        color: db == 0 ? Look.label : Look.faint;
+    }
+
+    MeterColumn {
+        x: 32px;
+        y: root.top;
+        width: (root.width - 32px - root.pad - 4px) / 2;
+        height: root.span;
+        level: Plate.out-left;
+    }
+
+    MeterColumn {
+        x: 32px + (root.width - 32px - root.pad - 4px) / 2 + 4px;
+        y: root.top;
+        width: (root.width - 32px - root.pad - 4px) / 2;
+        height: root.span;
+        level: Plate.out-right;
+    }
+
+    for side[i] in ["L", "R"]: Text {
+        x: 32px + i * ((root.width - 32px - root.pad - 4px) / 2 + 4px);
+        y: root.height - root.pad - 12px;
+        width: (root.width - 32px - root.pad - 4px) / 2;
+        height: 12px;
+        horizontal-alignment: center;
+        text: side;
+        font-size: 9px;
+        color: Look.faint;
+    }
+}

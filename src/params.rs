@@ -21,6 +21,8 @@
 
 use aura::prelude::*;
 
+use crate::meters::Meters;
+
 // ---------------------------------------------------------------------------
 // Choice lists
 // ---------------------------------------------------------------------------
@@ -217,11 +219,11 @@ pub struct VocadeParams {
     #[param(id = 901, name = "Output Level", group = "Output", range = "linear(-24, 12)", default = 0.0, unit = "dB")]
     pub output_level: FloatParam,
 
-    /// The output level, for the faceplate's meter. Not written yet. A meter
-    /// is not a host parameter and has no saved-project contract: AURA gives
-    /// it an ID of its own, outside the parameter range.
-    #[meter]
-    pub output_meter: MeterSlot,
+    /// The band and output levels the faceplate's meters show, written by
+    /// `process`. Not a host parameter: nothing here is saved with a
+    /// project or seen by the host.
+    #[skip]
+    pub meters: Meters,
 }
 
 /// Note names within an octave, sharps only.

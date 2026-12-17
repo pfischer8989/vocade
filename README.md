@@ -25,9 +25,9 @@ copies of every note, spread across the stereo field at the same loudness,
 and Glide slides between notes in Mono and Legato. The character section adds
 Formant, Unvoiced (the voice's own consonants mixed back in), Freeze, Drive,
 Dark Tone and Low Emphasis. At their defaults the unison, glide and
-character controls leave the sound as it was. The editor window is a
-placeholder until the faceplate pull request, which waits for Paul's visual
-sign-off.
+character controls leave the sound as it was. The editor is the faceplate,
+black with emerald green LEDs and accents: a control for every parameter, a
+live meter of the vocoder's bands and an output meter.
 
 Six factory presets (`src/presets.rs`) show up in the host's preset browser:
 Robot Voice, Low Machine, Frozen Drone, Driven Voice, Wide Choir and
@@ -58,8 +58,9 @@ Every pull request and push to `main` runs:
   universal (arm64 and x86_64) `Vocade.clap` built by
   `tools/package-macos.sh`, clap-validator on both slices (no test skipped),
   and the zipped bundle as an artifact.
-- **faceplate**: renders `ui/main.slint` headless with the pinned
-  `slint-viewer` and uploads the PNGs.
+- **faceplate**: renders the faceplate (`ui/main.slint`) headless with the
+  pinned `slint-viewer`, in each state in `tools/faceplate/`, checks each
+  image's size and uploads the PNGs.
 
 CI builds clap-validator from source at upstream commit `91ee840`
 (`CLAP_VALIDATOR_REV` in `.github/workflows/ci.yml`) rather than using the

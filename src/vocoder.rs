@@ -539,6 +539,18 @@ impl Vocoder {
         }
     }
 
+    /// The levels the live bank applies to its bands now, after the formant
+    /// shift and held while frozen, and how many bands it has: what the
+    /// faceplate's band meter shows. During a band-count change this is the
+    /// bank being faded in.
+    #[allow(clippy::float_cmp)]
+    pub(crate) fn applied_levels(&self) -> ([f32; MAX_BANDS], usize) {
+        let bank = &self.banks[self.live];
+        let formant = self.formant.value;
+        let levels = if formant == 0.0 { bank.envelope } else { bank.shifted_levels(formant) };
+        (levels, bank.bands.min(MAX_BANDS))
+    }
+
     /// The band count playing, or being faded in.
     #[cfg(test)]
     pub(crate) fn bands(&self) -> usize {

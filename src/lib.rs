@@ -21,7 +21,10 @@
 //! - the unvoiced pass-through mixes the voice's own s, t and sh sounds into
 //!   the vocoded signal, then Drive saturates it and Dark Tone and Low
 //!   Emphasis shape it (`src/character.rs`);
-//! - Dry/Wet blends the voice back in, and Output Level is applied last.
+//! - Dry/Wet blends the voice back in, and Output Level is applied last;
+//! - the faceplate (`ui/main.slint`, wired up in `src/editor.rs`) has a
+//!   control for every parameter, and meters of the vocoder's bands and the
+//!   output, which `process` publishes (`src/meters.rs`).
 //!
 //! A handful of factory presets (`src/presets.rs`) show up in the host's
 //! preset browser.
@@ -37,6 +40,8 @@ use aura::prelude::*;
 
 mod carrier;
 mod character;
+mod editor;
+pub mod meters;
 pub mod params;
 mod presets;
 #[cfg(test)]
@@ -285,7 +290,15 @@ impl DspState {
                 _ => out.fill(0.0),
             }
         }
+
+        // The output meter: this piece's peak in each channel.
+        params.meters.publish_peaks(peak_of(wet_l), peak_of(wet_r));
     }
+}
+
+/// The largest absolute sample of `signal`.
+fn peak_of(signal: &[f32]) -> f32 {
+    signal.iter().fold(0.0f32, |m, s| m.max(s.abs()))
 }
 
 /// A stereo input bus.
@@ -383,7 +396,16 @@ impl PluginLogic for Vocade {
         // A note event at or past the end of the block plays before the
         // next one.
         state.built_in.finish(params, &mut notes);
+        // The band meter: the levels the vocoder applies at the block's end.
+        let (levels, bands) = state.vocoder.applied_levels();
+        params.meters.publish_bands(&levels[..bands]);
         ProcessStatus::Continue
+    }
+
+    /// The faceplate: `ui/main.slint`, wired to the parameters and meters
+    /// in `src/editor.rs`.
+    fn editor(params: Arc<Self::Params>) -> Option<Box<dyn Editor>> {
+        Some(editor::faceplate(params))
     }
 }
 
@@ -531,6 +553,24 @@ mod tests {
         let level = settled_peak(&out);
         assert!(level > 0.01, "the robot voice is silent (peak {level})");
         assert!(level < 2.0, "the robot voice is too loud (peak {level})");
+    }
+
+    /// `process` publishes what the faceplate's meters show: the band count
+    /// and band levels the vocoder plays with, and the output's peaks.
+    #[test]
+    fn process_publishes_the_meter_levels() {
+        let mut rig = Rig::new(SR, 512, |p| p.bands.set_value(BandCount::TwentyFour));
+        assert_eq!(rig.params.meters.band_count(), 0);
+        let out = rig.run_without_sidechain(&voice(LEN), 512);
+        let meters = &rig.params.meters;
+        assert_eq!(meters.band_count(), 24);
+        assert!((0..24).any(|b| meters.band_level(b) > 0.001), "no band is lit");
+        assert!((24..32).all(|b| meters.band_level(b) == 0.0), "a band past the band count is lit");
+        let [left, right] = meters.take_peaks();
+        assert_eq!(left, peak(&[out[0].clone()]));
+        assert_eq!(right, peak(&[out[1].clone()]));
+        assert!(left > 0.01);
+        assert_eq!(meters.take_peaks(), [0.0, 0.0], "the peaks were not taken");
     }
 
     /// With robot mode off and no note held, the built-in carrier is silent,
