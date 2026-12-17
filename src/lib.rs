@@ -23,6 +23,9 @@
 //!   Emphasis shape it (`src/character.rs`);
 //! - Dry/Wet blends the voice back in, and Output Level is applied last.
 //!
+//! A handful of factory presets (`src/presets.rs`) show up in the host's
+//! preset browser.
+//!
 //! `vision.md` says what is built so far.
 //!
 //! ```bash
@@ -35,6 +38,7 @@ use aura::prelude::*;
 mod carrier;
 mod character;
 pub mod params;
+mod presets;
 #[cfg(test)]
 mod test_support;
 mod vocoder;
@@ -346,6 +350,12 @@ impl PluginLogic for Vocade {
     /// choice of configurations.
     fn bus_layouts() -> Vec<BusLayout> {
         vec![vocade_layout()]
+    }
+
+    /// The factory presets, listed in the host's preset browser and loaded
+    /// by their keys.
+    fn factory_presets() -> &'static [FactoryPreset] {
+        &presets::FACTORY_PRESETS
     }
 
     fn init(params: &Self::Params, sample_rate: f64) -> Self::DspState {

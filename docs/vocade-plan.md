@@ -122,7 +122,7 @@ The character block, proposed with the Phase 2 character pull request for Paul t
 
 - **Formant:** shifts the voice's band levels up (a smaller throat) or down (a larger one) the carrier's bands, by remapping the levels, so it adds no latency. Between bands the level is interpolated in a straight line.
 - **Unvoiced:** the level of a copy of the voice high-passed at 3 kHz, mixed into the vocoded signal before Drive. It is gated by how noisy the voice is (the share of its level above 3 kHz): shut below a quarter, open from a half. At 100 % the consonants come through at their own level.
-- **Freeze:** holds every band's level. The voice is still analysed while frozen, so letting go carries on from the held levels at the Attack and Release times. Held levels are not saved: a project opened with Freeze on (or a host restart while it is on) starts with nothing to hold, so Freeze first catches the next sound: the bands follow the voice at the Attack and Release times until the sum of every band's envelope has stayed above 0.01 (about −40 dB, summed) for the Attack time plus 5 ms, then hold, inside that first sound. Broadband noise spreads over every band, so a noise floor sets the hold from about −46 dBFS at 16 bands and about −49 dBFS at 32: the trigger point moves a little with the band count. The unvoiced pass-through still follows the live voice.
+- **Freeze:** holds every band's level. The voice is still analysed while frozen, so letting go carries on from the held levels at the Attack and Release times. Held levels are not saved: a project opened with Freeze on (or a host restart while it is on) starts with nothing to hold, and so does Freeze turned on (by hand, automation or a preset) while the bands are silent, so Freeze first catches the next sound: the bands follow the voice at the Attack and Release times until the sum of every band's envelope has stayed above 0.01 (about −40 dB, summed) for the Attack time plus 5 ms, then hold, inside that first sound. Broadband noise spreads over every band, so a noise floor sets the hold from about −46 dBFS at 16 bands and about −49 dBFS at 32: the trigger point moves a little with the band count. The unvoiced pass-through still follows the live voice.
 - **Drive:** saturation after the vocoder: a gain of up to 30 dB into a `tanh` curve, with the level brought down as the gain rises (1/√gain). The saturated signal blends in over the first quarter of the control and has fully taken over from there, so no sample gets out louder than 1.
 - **Dark Tone:** a 2-pole low-pass after Drive whose cutoff falls from 16 kHz to 700 Hz on a log scale; it blends in over the first eighth of the control.
 - **Low Emphasis:** a low shelf at 150 Hz after Dark Tone, lifting the lows by up to 12 dB.
@@ -146,6 +146,21 @@ Four carrier parameters, proposed with the Phase 2 carrier pull request for Paul
 - **Glide:** a new note slides from the pitch before it, evenly in pitch, and lands on its own pitch after the set time. Mono glides every new note from the last one played (after a gap too), from when the voice restarts on it; Legato glides only while notes overlap, so a note played after a gap starts on its pitch. Poly notes, and robot mode, start on their pitch: in Poly a note takes whichever voice is free, so there is no "note before" to glide from that a player could follow.
 
 A copy that Unison adds or removes fades in or out, and the copies' places in the stereo field glide over about 10 ms, so moving any of these never clicks; Detune moves the copies' pitch without a jump in their phase.
+
+## Factory presets (Phase 3)
+
+Six dark robotic presets, made fresh here from the parameters above, in `src/presets.rs`. They show up in the host's preset browser as Vocade's factory presets (CLAP preset discovery) and load by their keys. Each one sets every parameter, so it sounds the same whatever was playing before it. The names are the factory's, for Paul to rename: a host finds a preset again by its key, so a rename changes only the name.
+
+| Name | Key | What it is |
+|---|---|---|
+| Robot Voice | `robot-voice` | The default robot voice (16 bands, saw with a little noise and a sine sub, robot mode on C2), with Unvoiced at 35 % and a little Dark Tone. |
+| Low Machine | `low-machine` | 12 bands, a saw and narrow pulse over a square sub, robot mode on A1, Formant −5 st, a little Drive, Dark Tone 45 % and +6 dB Low Emphasis. Mono, with a 60 ms glide. |
+| Frozen Drone | `frozen-drone` | Freeze on: loaded over silence, it holds the first sound it hears as a sustained machine vowel (loaded mid-sound, it holds that sound), on five detuned copies of C2 at 24 bands, with Drive 70 %, Dark Tone 45 % and +6 dB Low Emphasis. |
+| Driven Voice | `driven-voice` | 8 bands with fast envelopes, a narrow pulse and saw with noise over a square sub, Formant +2 st, Unvoiced 50 %, Drive 65 % and Dark Tone 35 %. |
+| Wide Choir | `wide-choir` | 32 bands, seven copies of every note at 45 % Detune spread hard left and right, Formant −3 st, a softened top. Poly, for chords. |
+| Sidechain Voice | `sidechain-voice` | Carrier on Sidechain: the voice printed on another track, at 24 bands with quick envelopes, Unvoiced 45 %, a little Drive and Dark Tone. |
+
+None of them clips on a voice at a typical level (peaking near −5 dBFS) with a single held note or robot mode, at Output Level 0 dB: a test plays each one and prints its peak to the CI log.
 
 ## Roadmap
 
@@ -197,7 +212,7 @@ Done when: Paul signs off the faceplate, and the presets load from the host's br
 
 - **CPU budgets:** are the proposed budgets in vision.md acceptable?
 - **Faceplate size:** what size should the faceplate be?
-- **Presets:** about six dark robotic factory presets, named by the factory for you to rename later?
+- **Presets:** the six factory presets above are named by the factory: which names would you like instead?
 
 ## Sources
 

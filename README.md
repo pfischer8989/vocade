@@ -29,6 +29,10 @@ character controls leave the sound as it was. The editor window is a
 placeholder until the faceplate pull request, which waits for Paul's visual
 sign-off.
 
+Six factory presets (`src/presets.rs`) show up in the host's preset browser:
+Robot Voice, Low Machine, Frozen Drone, Driven Voice, Wide Choir and
+Sidechain Voice. The plan lists what each one is.
+
 ## Building
 
 Vocade depends on AURA by relative path, so check AURA out next to this
@@ -56,6 +60,14 @@ Every pull request and push to `main` runs:
   and the zipped bundle as an artifact.
 - **faceplate**: renders `ui/main.slint` headless with the pinned
   `slint-viewer` and uploads the PNGs.
+
+CI builds clap-validator from source at upstream commit `91ee840`
+(`CLAP_VALIDATOR_REV` in `.github/workflows/ci.yml`) rather than using the
+0.4.1 release binaries. Those binaries hang in the `preset-discovery-crawl`
+and `preset-discovery-load` tests on any plugin with two or more factory
+presets, as Vocade has. `91ee840` is the upstream commit that fixes that
+hang, a few commits after the release. CI can go back to a release binary
+once one includes the fix.
 
 ## macOS
 
