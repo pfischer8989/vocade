@@ -16,7 +16,7 @@
 
 use std::rc::Rc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use aura::EditorBridge;
 use aura::prelude::*;
@@ -164,14 +164,23 @@ impl Frames {
 
 /// The faceplate, as the host's editor.
 pub(crate) fn faceplate(params: Arc<VocadeParams>) -> Box<dyn Editor> {
+    // Counts drawn frames for the Linux first-frame guard (`first_frame.rs`).
+    let drawn = Arc::new(AtomicU64::new(0));
+    let frame_counter = Arc::clone(&drawn);
     let frames = Arc::new(Frames::default());
     let (build_params, build_frames) = (Arc::clone(&params), Arc::clone(&frames));
-    aura_editor::AuraSlintEditor::new(
-        SIZE,
-        move |context| build(Host { params: Arc::clone(&build_params), context }, &build_frames),
-        move |ui, _context| sync(ui, &params, &frames),
+    crate::first_frame::guard(
+        aura_editor::AuraSlintEditor::new(
+            SIZE,
+            move |context| build(Host { params: Arc::clone(&build_params), context }, &build_frames),
+            move |ui, _context| {
+                frame_counter.fetch_add(1, Ordering::Relaxed);
+                sync(ui, &params, &frames);
+            },
+        )
+        .into_editor(),
+        drawn,
     )
-    .into_editor()
 }
 
 /// Makes the faceplate, showing every parameter as it is now, and wires its

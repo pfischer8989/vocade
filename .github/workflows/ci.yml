@@ -103,7 +103,8 @@ jobs:
             libxcb-dri2-0-dev libxcursor-dev libxrandr-dev libxi-dev \
             libxkbcommon-dev libxkbcommon-x11-dev libgl1-mesa-dev \
             libvulkan-dev libwayland-dev \
-            libfontconfig1-dev libfreetype-dev libudev-dev
+            libfontconfig1-dev libfreetype-dev libudev-dev \
+            xvfb
 
       - name: Install Rust (stable + clippy)
         uses: dtolnay/rust-toolchain@stable
@@ -131,6 +132,15 @@ jobs:
         # core each takes, and fails on a gross overrun of the stated budgets
         # (set in src/lib.rs, stated in vision.md under "CPU budgets").
         run: cargo test --release --locked --features clap cpu_budget
+
+      - name: X11 first-frame test (Xvfb)
+        # The editor's first-frame guard (src/first_frame.rs) needs a real X
+        # server, so `cargo test` above lists its tests as ignored and they run
+        # here against Xvfb: they reproduce the REAPER first-open race in
+        # baseview and check the guard gets the window drawing, also when the
+        # editor is resized before its first frame, and that it keeps drawing
+        # after a resize.
+        run: xvfb-run -a cargo test --locked --features clap first_frame -- --ignored
 
       - name: Install cargo-aura
         working-directory: .
