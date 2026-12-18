@@ -1,0 +1,195 @@
+name: Release build
+
+# Builds the Vocade.clap release zips (Linux x86_64 and macOS universal) and a
+# SHA256SUMS file over them, and keeps them as workflow artifacts. Compiled
+# builds are distributed on Gumroad; this workflow publishes nothing itself:
+# it creates no GitHub Release and uploads no release assets.
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Same pinned AURA commit as ci.yml; bump both together.
+  AURA_REPO: LX-Audiolabs/aura
+  AURA_REF: 1e7a78a1ebf50d24b0af4c91398d0c1aa4b42948
+
+jobs:
+  version:
+    # The name used in the zip file names: the tag (v1.2.3) on a tag push,
+    # otherwise the branch or ref name and the short commit.
+    runs-on: ubuntu-latest
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+    steps:
+      - id: name
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then
+            name="$REF_NAME"
+          else
+            name="${REF_NAME}-${GITHUB_SHA::7}"
+          fi
+          name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "release name: $name"
+
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: vocade
+    env:
+      ZIP_NAME: vocade-${{ needs.version.outputs.name }}-linux-x86_64.zip
+    steps:
+      - name: Check out vocade
+        uses: actions/checkout@v4
+        with:
+          path: vocade
+
+      - name: Check out AURA (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.AURA_REPO }}
+          ref: ${{ env.AURA_REF }}
+          path: aura
+
+      - name: Install Linux build dependencies
+        working-directory: .
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libclang-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev \
+            libxcb-shape0-dev libxcb-xfixes0-dev libxcb-icccm4-dev \
+            libxcb-dri2-0-dev libxcursor-dev libxrandr-dev libxi-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libgl1-mesa-dev \
+            libvulkan-dev libwayland-dev \
+            libfontconfig1-dev libfreetype-dev libudev-dev zip
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-aura
+        working-directory: .
+        run: cargo install --path aura/tools/cargo-aura --locked
+
+      - name: Build release Vocade.clap
+        # `cargo aura install` packages the cdylib as `Vocade.clap`. CLAPINS
+        # points it at a scratch dir on the runner, never a real plugin folder.
+        env:
+          AURA_PATH: ${{ github.workspace }}/aura
+          CLAPINS: ${{ runner.temp }}/clap
+        run: |
+          cargo aura build --clap --release
+          cargo aura install --clap --release
+          ls -l "$CLAPINS"
+          test -e "$CLAPINS/Vocade.clap"
+
+      - name: Zip Vocade.clap
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          (cd "$RUNNER_TEMP/clap" && zip -r "$RUNNER_TEMP/dist/$ZIP_NAME" Vocade.clap)
+          unzip -l "$RUNNER_TEMP/dist/$ZIP_NAME"
+
+      - name: Upload Linux zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: vocade-linux-x86_64
+          path: ${{ runner.temp }}/dist/${{ env.ZIP_NAME }}
+          if-no-files-found: error
+          retention-days: 90
+
+  macos:
+    needs: version
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: vocade
+    env:
+      ZIP_NAME: vocade-${{ needs.version.outputs.name }}-macos-universal.zip
+    steps:
+      - name: Check out vocade
+        uses: actions/checkout@v4
+        with:
+          path: vocade
+
+      - name: Check out AURA (pinned)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.AURA_REPO }}
+          ref: ${{ env.AURA_REF }}
+          path: aura
+
+      - name: Install Rust (stable, both Apple targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install cargo-aura
+        working-directory: .
+        run: cargo install --path aura/tools/cargo-aura --locked
+
+      - name: Build universal Vocade.clap
+        # tools/package-macos.sh builds both architectures, joins them with
+        # lipo, sets the bundle identifier and ad-hoc signs the bundle.
+        env:
+          AURA_PATH: ${{ github.workspace }}/aura
+        run: tools/package-macos.sh "$RUNNER_TEMP/clap"
+
+      - name: Zip the bundle
+        # ditto keeps the bundle's permissions and ad-hoc signature.
+        run: |
+          mkdir -p "$RUNNER_TEMP/dist"
+          ditto -c -k --keepParent "$RUNNER_TEMP/clap/Vocade.clap" \
+            "$RUNNER_TEMP/dist/$ZIP_NAME"
+          unzip -l "$RUNNER_TEMP/dist/$ZIP_NAME"
+
+      - name: Upload macOS zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: vocade-macos-universal
+          path: ${{ runner.temp }}/dist/${{ env.ZIP_NAME }}
+          if-no-files-found: error
+          retention-days: 90
+
+  checksums:
+    needs: [linux, macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download the zips
+        uses: actions/download-artifact@v4
+        with:
+          pattern: vocade-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          ls -l
+          sha256sum -- *.zip > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 2
+
+      - name: Upload zips and SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: vocade-release
+          path: |
+            dist/*.zip
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 90
