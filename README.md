@@ -33,6 +33,12 @@ Six factory presets (`src/presets.rs`) show up in the host's preset browser:
 Robot Voice, Low Machine, Frozen Drone, Driven Voice, Wide Choir and
 Sidechain Voice. The plan lists what each one is.
 
+## Downloads
+
+Compiled builds of Vocade are available on Gumroad:
+<https://clisten4.gumroad.com>. The source code is here, under
+GPL-3.0-or-later.
+
 ## Building
 
 Vocade depends on AURA by relative path, so check AURA out next to this
@@ -69,6 +75,11 @@ and `preset-discovery-load` tests on any plugin with two or more factory
 presets, as Vocade has. `91ee840` is the upstream commit that fixes that
 hang, a few commits after the release. CI can go back to a release binary
 once one includes the fix.
+
+The **Release build** workflow (`.github/workflows/release.yml`) runs on a
+`v*` tag push or by hand. It builds a Linux x86_64 zip and a macOS universal
+zip of `Vocade.clap`, writes a `SHA256SUMS` file over them and keeps all
+three as workflow artifacts for 90 days. It does not publish anything.
 
 ## macOS
 
