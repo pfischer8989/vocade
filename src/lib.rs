@@ -41,6 +41,7 @@ use aura::prelude::*;
 mod carrier;
 mod character;
 mod editor;
+mod first_frame;
 pub mod meters;
 pub mod params;
 mod presets;
